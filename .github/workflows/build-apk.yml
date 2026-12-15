@@ -26,13 +26,6 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" "platforms;android-35" "build-tools;35.0.0"
 
-      - name: Generate Gradle Wrapper if missing
-        run: |
-          if [ ! -f "./gradlew" ]; then
-            gradle wrapper --gradle-version 8.9 --distribution-type bin
-          fi
-          chmod +x gradlew
-
       - name: Write PesaLedger project files
         run: |
           mkdir -p .github/workflows
@@ -68,6 +61,13 @@ jobs:
               id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false
               id("com.google.devtools.ksp") version "2.0.21-1.0.27" apply false
           }
+          EOF
+
+          cat << 'EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.nonTransitiveRClass=true
           EOF
 
           cat << 'EOF' > app/build.gradle.kts
@@ -1013,6 +1013,13 @@ jobs:
               }
           }
           EOF
+
+      - name: Generate Official Gradle 8.9 Wrapper
+        run: |
+          curl -fsSL "https://services.gradle.org/distributions/gradle-8.9-bin.zip" -o /tmp/gradle-8.9-bin.zip
+          unzip -q /tmp/gradle-8.9-bin.zip -d /tmp
+          /tmp/gradle-8.9/bin/gradle wrapper --gradle-version 8.9 --distribution-type bin
+          chmod +x gradlew
 
       - name: Build Debug APK
         run: ./gradlew assembleDebug --stacktrace
