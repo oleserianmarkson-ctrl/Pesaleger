@@ -41,7 +41,7 @@ jobs:
 
           sample_rate = 22050
           duration = 1.1
-          notes = [587.33, 783.99, 987.77]  # D5 -> G5 -> B5 distinct bell triad
+          notes = [587.33, 783.99, 987.77]
           frames = bytearray()
 
           for i in range(int(sample_rate * duration)):
@@ -112,8 +112,8 @@ jobs:
                   applicationId = "com.pesaledger"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 4
-                  versionName = "1.3"
+                  versionCode = 6
+                  versionName = "1.5"
               }
 
               buildTypes {
@@ -209,7 +209,9 @@ jobs:
 
           enum class FlowKind { IN, OUT, FULIZA_LOAN, FULIZA_REPAY }
           enum class MoneyBucket { UNSORTED, BUSINESS, PERSONAL }
-          enum class UsageMode { SINGLE_MPESA, SEPARATE_POCHI_TILL, PERSONAL_ONLY }
+          enum class AccountRole { PERSONAL, BUSINESS }
+          enum class BusinessChannel { TILL_OR_POCHI, NORMAL_MPESA }
+          enum class ThemeChoice { SYSTEM, DARK, LIGHT }
 
           data class ParsedSmsItem(
               val txCode: String,
@@ -218,7 +220,7 @@ jobs:
               val fee: Double,
               val balance: Double,
               val party: String,
-              val isMerchantChannel: Boolean,
+              val isTillOrPochi: Boolean,
               val categoryHint: String,
               val timestamp: Long
           )
@@ -228,18 +230,6 @@ jobs:
               private val amountPattern = Regex("Ksh([\\d,]+\\.\\d{2})", RegexOption.IGNORE_CASE)
               private val feePattern = Regex("Transaction cost,?\\s*Ksh([\\d,]+\\.\\d{2})", RegexOption.IGNORE_CASE)
               private val balancePattern = Regex("New M-PESA balance is Ksh([\\d,]+\\.\\d{2})", RegexOption.IGNORE_CASE)
-
-              private val transportWords = listOf(
-                  "sacco", "matatu", "shuttle", "coach", "express", "bus", "boda",
-                  "riders", "stage", "fuel", "petrol", "total", "shell", "rubis"
-              )
-              private val foodWords = listOf(
-                  "hotel", "cafe", "kitchen", "eatery", "bakery", "butchery", "grill",
-                  "kibanda", "milk", "water", "supermarket", "mart"
-              )
-              private val clothesWords = listOf(
-                  "fashion", "boutique", "wear", "shoes", "collection", "salon", "barber", "kinyozi"
-              )
 
               fun parse(sender: String, body: String, timestamp: Long = System.currentTimeMillis()): ParsedSmsItem? {
                   if (!sender.contains("MPESA", ignoreCase = true) && !body.contains("Confirmed", ignoreCase = true)) {
@@ -254,9 +244,9 @@ jobs:
                   val amount = amounts.first()
                   val fee = feePattern.find(body)?.groupValues?.get(1)?.replace(",", "")?.toDoubleOrNull() ?: 0.0
                   val balance = balancePattern.find(body)?.groupValues?.get(1)?.replace(",", "")?.toDoubleOrNull() ?: 0.0
-                  val isMerchant = body.contains("Pochi", ignoreCase = true) ||
-                      body.contains("Buy Goods", ignoreCase = true) ||
-                      body.contains("Till", ignoreCase = true)
+                  val isTillOrPochi = body.contains("Pochi", ignoreCase = true) ||
+                      body.contains("Till", ignoreCase = true) ||
+                      body.contains("Buy Goods", ignoreCase = true)
 
                   val flowKind = when {
                       body.contains("Fuliza M-PESA amount is", ignoreCase = true) -> FlowKind.FULIZA_LOAN
@@ -266,7 +256,7 @@ jobs:
                   }
 
                   val party = extractParty(body, flowKind)
-                  val hint = guessHint(body, party, flowKind, amount)
+                  val hint = guessHint(body, party, flowKind)
 
                   return ParsedSmsItem(
                       txCode = code,
@@ -275,7 +265,7 @@ jobs:
                       fee = fee,
                       balance = balance,
                       party = party,
-                      isMerchantChannel = isMerchant,
+                      isTillOrPochi = isTillOrPochi,
                       categoryHint = hint,
                       timestamp = timestamp
                   )
@@ -288,20 +278,17 @@ jobs:
                   } else {
                       Regex("(?:sent to|paid to|from)\\s+([A-Za-z0-9\\s.'-]+?)\\s+on\\s+", RegexOption.IGNORE_CASE)
                   }
-                  return regex.find(body)?.groupValues?.get(1)?.trim()?.take(32) ?: "M-Pesa Entry"
+                  return regex.find(body)?.groupValues?.get(1)?.trim()?.take(32) ?: "M-Pesa"
               }
 
-              private fun guessHint(body: String, party: String, flowKind: FlowKind, amount: Double): String {
+              private fun guessHint(body: String, party: String, flowKind: FlowKind): String {
                   val text = "${body.lowercase(Locale.ROOT)} ${party.lowercase(Locale.ROOT)}"
                   return when {
                       flowKind == FlowKind.FULIZA_LOAN || flowKind == FlowKind.FULIZA_REPAY -> "Fuliza"
-                      text.contains("airtime") || text.contains("bundles") -> "Airtime"
-                      transportWords.any { text.contains(it) } -> "Transport"
-                      foodWords.any { text.contains(it) } -> "Food"
-                      clothesWords.any { text.contains(it) } -> "Clothes"
-                      flowKind == FlowKind.OUT && amount <= 150.0 -> "Transport"
-                      flowKind == FlowKind.IN -> "Sales"
-                      else -> "General"
+                      text.contains("pochi") -> "Pochi"
+                      text.contains("till") || text.contains("buy goods") -> "Till"
+                      flowKind == FlowKind.IN -> "Money In"
+                      else -> "Money Out"
                   }
               }
           }
@@ -310,11 +297,24 @@ jobs:
           cat << 'EOF' > app/src/main/java/com/pesaledger/data/PesaDatabase.kt
           package com.pesaledger.data
 
+          import android.content.ContentValues
           import android.content.Context
+          import android.graphics.Paint
+          import android.graphics.pdf.PdfDocument
+          import android.os.Build
+          import android.os.Environment
+          import android.provider.MediaStore
           import androidx.room.*
           import com.pesaledger.domain.FlowKind
           import com.pesaledger.domain.MoneyBucket
+          import kotlinx.coroutines.Dispatchers
           import kotlinx.coroutines.flow.Flow
+          import kotlinx.coroutines.withContext
+          import java.io.File
+          import java.io.FileOutputStream
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
 
           @Entity(tableName = "ledger_entries")
           data class TransactionRecord(
@@ -385,55 +385,149 @@ jobs:
               }
           }
 
-          data class LedgerSnapshot(
-              val businessIn: Double = 0.0,
-              val businessOut: Double = 0.0,
-              val businessFees: Double = 0.0,
-              val netBusinessProfit: Double = 0.0,
-              val personalSpent: Double = 0.0,
-              val fulizaBalance: Double = 0.0,
+          data class SimpleSnapshot(
+              val moneyIn: Double = 0.0,
+              val moneyOut: Double = 0.0,
+              val fees: Double = 0.0,
+              val netLeft: Double = 0.0,
               val latestBalance: Double = 0.0,
               val unsortedCount: Int = 0
-          ) {
-              val warnPersonalEatingStock: Boolean
-                  get() = netBusinessProfit > 0 && personalSpent > (netBusinessProfit * 0.7)
-          }
+          )
 
-          fun computeSnapshot(entries: List<TransactionRecord>): LedgerSnapshot {
-              val bizIn = entries.filter { it.bucket == MoneyBucket.BUSINESS && it.flowKind == FlowKind.IN }.sumOf { it.amount }
-              val bizOut = entries.filter { it.bucket == MoneyBucket.BUSINESS && it.flowKind == FlowKind.OUT }.sumOf { it.amount }
-              val bizFees = entries.filter { it.bucket == MoneyBucket.BUSINESS }.sumOf { it.fee }
+          data class SimpleReportData(
+              val title: String,
+              val periodText: String,
+              val moneyIn: Double,
+              val moneyOut: Double,
+              val fees: Double,
+              val netLeft: Double,
+              val latestBalance: Double,
+              val paidLines: List<String>
+          )
 
-              val personalTotal = entries.filter { it.bucket == MoneyBucket.PERSONAL && it.flowKind == FlowKind.OUT }
-                  .sumOf { it.amount + it.fee }
+          fun computeSnapshot(entries: List<TransactionRecord>, businessOnly: Boolean): SimpleSnapshot {
+              val scoped = if (businessOnly) {
+                  entries.filter { it.bucket == MoneyBucket.BUSINESS }
+              } else {
+                  entries
+              }
+              val mIn = scoped.filter { it.flowKind == FlowKind.IN }.sumOf { it.amount }
+              val mOut = scoped.filter { it.flowKind == FlowKind.OUT }.sumOf { it.amount }
+              val mFees = scoped.sumOf { it.fee }
 
-              val fulizaTaken = entries.filter { it.flowKind == FlowKind.FULIZA_LOAN }.sumOf { it.amount }
-              val fulizaPaid = entries.filter { it.flowKind == FlowKind.FULIZA_REPAY }.sumOf { it.amount }
-
-              return LedgerSnapshot(
-                  businessIn = bizIn,
-                  businessOut = bizOut,
-                  businessFees = bizFees,
-                  netBusinessProfit = bizIn - bizOut - bizFees,
-                  personalSpent = personalTotal,
-                  fulizaBalance = (fulizaTaken - fulizaPaid).coerceAtLeast(0.0),
+              return SimpleSnapshot(
+                  moneyIn = mIn,
+                  moneyOut = mOut,
+                  fees = mFees,
+                  netLeft = mIn - mOut - mFees,
                   latestBalance = entries.firstOrNull()?.balanceAfter ?: 0.0,
                   unsortedCount = entries.count { it.bucket == MoneyBucket.UNSORTED }
               )
           }
 
-          fun buildPeriodSummary(entries: List<TransactionRecord>, windowDays: Int, label: String): String {
+          fun buildSimpleReport(entries: List<TransactionRecord>, windowDays: Int, title: String, periodText: String): SimpleReportData {
               val cutoff = System.currentTimeMillis() - (windowDays.toLong() * 24L * 60L * 60L * 1000L)
               val slice = entries.filter { it.timestamp >= cutoff }
-              val added = slice.filter { it.flowKind == FlowKind.IN }.sumOf { it.amount }
-              val removedItems = slice.filter { it.flowKind == FlowKind.OUT }
-              val removed = removedItems.sumOf { it.amount }
+              val mIn = slice.filter { it.flowKind == FlowKind.IN }.sumOf { it.amount }
+              val outItems = slice.filter { it.flowKind == FlowKind.OUT }
+              val mOut = outItems.sumOf { it.amount }
               val fees = slice.sumOf { it.fee }
               val balance = entries.firstOrNull()?.balanceAfter ?: 0.0
-              val recipients = removedItems.take(3).joinToString(", ") { "${it.party} (${it.amount.toInt()})" }
-                  .ifBlank { "None" }
-              return "$label: In KES ${added.toInt()} | Out KES ${removed.toInt()} | Fees KES ${fees.toInt()} | Paid: $recipients | Bal: KES ${balance.toInt()}"
+              val paidLines = outItems.take(8).map { "${it.party}: KES ${"%,.0f".format(it.amount)}" }
+
+              return SimpleReportData(
+                  title = title,
+                  periodText = periodText,
+                  moneyIn = mIn,
+                  moneyOut = mOut,
+                  fees = fees,
+                  netLeft = mIn - mOut - fees,
+                  latestBalance = balance,
+                  paidLines = paidLines
+              )
           }
+
+          fun buildPeriodSummary(entries: List<TransactionRecord>, windowDays: Int, label: String): String {
+              val r = buildSimpleReport(entries, windowDays, label, label)
+              val paidPreview = r.paidLines.take(3).joinToString(", ").ifBlank { "None" }
+              return "$label: Money In KES ${"%,.0f".format(r.moneyIn)} | Money Out KES ${"%,.0f".format(r.moneyOut)} | Charges KES ${"%,.0f".format(r.fees)} | Paid: $paidPreview | Balance: KES ${"%,.0f".format(r.latestBalance)}"
+          }
+
+          suspend fun saveReportPdfToDownloads(context: Context, report: SimpleReportData): String =
+              withContext(Dispatchers.IO) {
+                  val dateStamp = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date())
+                  val safeName = "PesaLedger_${report.title.replace("[^A-Za-z0-9]+".toRegex(), "_")}.pdf"
+
+                  val doc = PdfDocument()
+                  val pageInfo = PdfDocument.PageInfo.Builder(595, 842, 1).create()
+                  val page = doc.startPage(pageInfo)
+                  val canvas = page.canvas
+
+                  val titlePaint = Paint().apply {
+                      textSize = 20f
+                      isFakeBoldText = true
+                  }
+                  val subPaint = Paint().apply {
+                      textSize = 13f
+                  }
+                  val bodyPaint = Paint().apply {
+                      textSize = 14f
+                  }
+
+                  var y = 60f
+                  canvas.drawText("PesaLedger — ${report.title}", 40f, y, titlePaint)
+                  y += 24f
+                  canvas.drawText("${report.periodText}  •  Created: $dateStamp", 40f, y, subPaint)
+                  y += 36f
+
+                  val lines = buildList {
+                      add("Money In (Added): KES ${"%,.0f".format(report.moneyIn)}")
+                      add("Money Out (Spent / Removed): KES ${"%,.0f".format(report.moneyOut)}")
+                      add("M-Pesa Charges (Fees): KES ${"%,.0f".format(report.fees)}")
+                      add("Net Left (In - Out - Fees): KES ${"%,.0f".format(report.netLeft)}")
+                      add("Current M-Pesa Balance: KES ${"%,.0f".format(report.latestBalance)}")
+                      add("")
+                      add("Who Got Paid:")
+                      if (report.paidLines.isEmpty()) {
+                          add("  - No money paid out in this period")
+                      } else {
+                          report.paidLines.forEach { add("  - $it") }
+                      }
+                  }
+
+                  lines.forEach { text ->
+                      canvas.drawText(text, 40f, y, bodyPaint)
+                      y += 26f
+                  }
+
+                  doc.finishPage(page)
+
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                          val values = ContentValues().apply {
+                              put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                              put(MediaStore.Downloads.MIME_TYPE, "application/pdf")
+                              put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                          }
+                          val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                              ?: return@withContext "Could not save PDF"
+                          context.contentResolver.openOutputStream(uri)?.use { out ->
+                              doc.writeTo(out)
+                          }
+                      } else {
+                          @Suppress("DEPRECATION")
+                          val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                          downloadsDir.mkdirs()
+                          val outFile = File(downloadsDir, safeName)
+                          FileOutputStream(outFile).use { out ->
+                              doc.writeTo(out)
+                          }
+                      }
+                      "Saved PDF to Downloads: $safeName"
+                  } finally {
+                      doc.close()
+                  }
+              }
           EOF
 
           cat << 'EOF' > app/src/main/java/com/pesaledger/receiver/IncomingMpesaReceiver.kt
@@ -454,14 +548,16 @@ jobs:
           import androidx.core.app.ActivityCompat
           import androidx.core.app.NotificationCompat
           import androidx.core.app.NotificationManagerCompat
+          import com.pesaledger.MainActivity
           import com.pesaledger.R
           import com.pesaledger.data.PesaDatabase
           import com.pesaledger.data.TransactionRecord
           import com.pesaledger.data.buildPeriodSummary
+          import com.pesaledger.domain.AccountRole
+          import com.pesaledger.domain.BusinessChannel
           import com.pesaledger.domain.FlowKind
           import com.pesaledger.domain.MoneyBucket
           import com.pesaledger.domain.SmsParser
-          import com.pesaledger.domain.UsageMode
           import kotlinx.coroutines.CoroutineScope
           import kotlinx.coroutines.Dispatchers
           import kotlinx.coroutines.launch
@@ -482,12 +578,13 @@ jobs:
                   val parsed = SmsParser.parse(sender, body) ?: return
 
                   val prefs = context.getSharedPreferences("pesaledger_prefs", Context.MODE_PRIVATE)
-                  val mode = UsageMode.valueOf(prefs.getString("usage_mode", UsageMode.SINGLE_MPESA.name)!!)
+                  val role = AccountRole.valueOf(prefs.getString("account_role", AccountRole.BUSINESS.name)!!)
+                  val channel = BusinessChannel.valueOf(prefs.getString("business_channel", BusinessChannel.NORMAL_MPESA.name)!!)
 
                   val startingBucket = when {
-                      mode == UsageMode.PERSONAL_ONLY -> MoneyBucket.PERSONAL
-                      mode == UsageMode.SEPARATE_POCHI_TILL && parsed.isMerchantChannel -> MoneyBucket.BUSINESS
-                      mode == UsageMode.SEPARATE_POCHI_TILL && !parsed.isMerchantChannel -> MoneyBucket.PERSONAL
+                      role == AccountRole.PERSONAL -> MoneyBucket.PERSONAL
+                      channel == BusinessChannel.TILL_OR_POCHI && parsed.isTillOrPochi -> MoneyBucket.BUSINESS
+                      channel == BusinessChannel.TILL_OR_POCHI && !parsed.isTillOrPochi -> MoneyBucket.PERSONAL
                       else -> MoneyBucket.UNSORTED
                   }
 
@@ -549,11 +646,11 @@ jobs:
                       )
                   }
 
-                  val bizLabel = if (flowKind == FlowKind.IN) "Business Sale" else "Business Stock"
+                  val bizLabel = if (flowKind == FlowKind.IN) "Business In" else "Business Out"
                   val notif = NotificationCompat.Builder(context, channelId)
                       .setSmallIcon(android.R.drawable.ic_dialog_info)
                       .setContentTitle("$verb KES ${amount.toInt()} • $party")
-                      .setContentText("Fee: KES ${fee.toInt()} • Tap Business or Personal")
+                      .setContentText("Fee: KES ${fee.toInt()} • Business or Personal?")
                       .setPriority(NotificationCompat.PRIORITY_HIGH)
                       .setAutoCancel(true)
                       .addAction(0, "Business", makeIntent(MoneyBucket.BUSINESS, bizLabel, 1))
@@ -593,22 +690,22 @@ jobs:
                           val entries = PesaDatabase.open(context).ledgerDao().getAllEntriesOnce()
                           val (title, summary, notifId) = when (type) {
                               REMINDER_TYPE_WEEKLY -> Triple(
-                                  "Weekly M-Pesa Alarm (Sun 8:00 PM)",
+                                  "Weekly Summary (Sun 8:00 PM)",
                                   buildPeriodSummary(entries, 7, "Past 7 Days"),
                                   9102
                               )
                               REMINDER_TYPE_MONTHLY -> Triple(
-                                  "Month-End M-Pesa Alarm (7:00 PM)",
+                                  "Month-End Summary (7:00 PM)",
                                   buildPeriodSummary(entries, 30, "Month Summary"),
                                   9103
                               )
                               else -> Triple(
-                                  "Nightly M-Pesa Alarm (8:00 PM)",
+                                  "Daily Summary (8:00 PM)",
                                   buildPeriodSummary(entries, 1, "Today"),
                                   9101
                               )
                           }
-                          triggerAlarmBellNotification(context, title, summary, notifId)
+                          triggerAlarmBellNotification(context, title, summary, notifId, type)
                           if (type == REMINDER_TYPE_MONTHLY) {
                               scheduleNextMonthEndAlarm(context)
                           }
@@ -619,7 +716,13 @@ jobs:
               }
           }
 
-          fun triggerAlarmBellNotification(context: Context, title: String, message: String, notifId: Int) {
+          fun triggerAlarmBellNotification(
+              context: Context,
+              title: String,
+              message: String,
+              notifId: Int,
+              reportType: String = REMINDER_TYPE_NIGHTLY
+          ) {
               val channelId = "pesaledger_alarm_bell_v1"
               val bellUri = Uri.parse("android.resource://${context.packageName}/${R.raw.pesaledger_bell}")
               val audioAttrs = AudioAttributes.Builder()
@@ -642,6 +745,15 @@ jobs:
                   != PackageManager.PERMISSION_GRANTED
               ) return
 
+              val openIntent = Intent(context, MainActivity::class.java).apply {
+                  putExtra("open_report_type", reportType)
+                  flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+              }
+              val openPending = PendingIntent.getActivity(
+                  context, notifId, openIntent,
+                  PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+              )
+
               val notif = NotificationCompat.Builder(context, channelId)
                   .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
                   .setContentTitle(title)
@@ -650,6 +762,7 @@ jobs:
                   .setCategory(NotificationCompat.CATEGORY_ALARM)
                   .setPriority(NotificationCompat.PRIORITY_MAX)
                   .setSound(bellUri)
+                  .setContentIntent(openPending)
                   .setAutoCancel(true)
                   .build()
 
@@ -691,7 +804,6 @@ jobs:
               val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
               val now = System.currentTimeMillis()
 
-              // 1. Nightly alarm every day at 8:00 PM (20:00)
               val nightlyCal = Calendar.getInstance().apply {
                   set(Calendar.HOUR_OF_DAY, 20)
                   set(Calendar.MINUTE, 0)
@@ -709,7 +821,6 @@ jobs:
                   AlarmManager.RTC_WAKEUP, nightlyCal.timeInMillis, AlarmManager.INTERVAL_DAY, nightlyPi
               )
 
-              // 2. Weekly alarm every Sunday at 8:00 PM (20:00)
               val weeklyCal = Calendar.getInstance().apply {
                   set(Calendar.DAY_OF_WEEK, Calendar.SUNDAY)
                   set(Calendar.HOUR_OF_DAY, 20)
@@ -728,7 +839,6 @@ jobs:
                   AlarmManager.RTC_WAKEUP, weeklyCal.timeInMillis, AlarmManager.INTERVAL_DAY * 7L, weeklyPi
               )
 
-              // 3. Monthly alarm on the last day of the month at 7:00 PM (19:00)
               scheduleNextMonthEndAlarm(context)
           }
           EOF
@@ -738,7 +848,6 @@ jobs:
 
           import android.content.Context
           import android.net.Uri
-          import android.os.Environment
           import androidx.compose.foundation.layout.*
           import androidx.compose.foundation.lazy.LazyColumn
           import androidx.compose.foundation.lazy.items
@@ -748,21 +857,21 @@ jobs:
           import androidx.compose.ui.platform.LocalContext
           import androidx.compose.ui.text.font.FontWeight
           import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
           import com.pesaledger.data.*
           import com.pesaledger.domain.*
-          import com.pesaledger.receiver.ensureDefaultAlarmsScheduled
-          import com.pesaledger.receiver.triggerAlarmBellNotification
+          import com.pesaledger.receiver.*
           import kotlinx.coroutines.Dispatchers
           import kotlinx.coroutines.launch
           import kotlinx.coroutines.withContext
-          import org.json.JSONArray
-          import org.json.JSONObject
-          import java.io.File
 
           @Composable
           fun PesaLedgerHome(
-              darkTheme: Boolean,
-              onToggleTheme: (Boolean) -> Unit
+              themeChoice: ThemeChoice,
+              onThemeChoiceChange: (ThemeChoice) -> Unit,
+              largeText: Boolean,
+              onLargeTextChange: (Boolean) -> Unit,
+              initialReportType: String? = null
           ) {
               val context = LocalContext.current
               val prefs = remember { context.getSharedPreferences("pesaledger_prefs", Context.MODE_PRIVATE) }
@@ -770,29 +879,83 @@ jobs:
               val entries by dao.watchEntries().collectAsState(initial = emptyList())
               val unsorted by dao.watchUnsorted().collectAsState(initial = emptyList())
               val openDeni by dao.watchOpenDeni().collectAsState(initial = emptyList())
-              val snapshot = remember(entries) { computeSnapshot(entries) }
+
+              val role = remember {
+                  AccountRole.valueOf(prefs.getString("account_role", AccountRole.BUSINESS.name)!!)
+              }
+              val isBusiness = role == AccountRole.BUSINESS
+              val snapshot = remember(entries, isBusiness) { computeSnapshot(entries, businessOnly = isBusiness) }
 
               LaunchedEffect(Unit) {
                   ensureDefaultAlarmsScheduled(context)
               }
 
+              var showMoreMenu by remember { mutableStateOf(false) }
+              var showAccessibilitySheet by remember { mutableStateOf(false) }
+              var activeReportType by remember(initialReportType) { mutableStateOf(initialReportType) }
               var sortingNow by remember { mutableStateOf(false) }
               var statusMessage by remember { mutableStateOf<String?>(null) }
               var customerInput by remember { mutableStateOf("") }
               var amountInput by remember { mutableStateOf("") }
-
-              val currentMode = remember {
-                  UsageMode.valueOf(prefs.getString("usage_mode", UsageMode.SINGLE_MPESA.name)!!)
-              }
               val scope = rememberCoroutineScope()
+
+              val bodySp = if (largeText) 18.sp else 15.sp
+              val titleSp = if (largeText) 22.sp else 19.sp
+
+              if (activeReportType != null) {
+                  val reportData = remember(entries, activeReportType) {
+                      when (activeReportType) {
+                          REMINDER_TYPE_WEEKLY -> buildSimpleReport(
+                              entries, 7, "Weekly Summary", "Past 7 Days (Sun 8:00 PM)"
+                          )
+                          REMINDER_TYPE_MONTHLY -> buildSimpleReport(
+                              entries, 30, "Monthly Summary", "End of Month (7:00 PM)"
+                          )
+                          else -> buildSimpleReport(
+                              entries, 1, "Daily Summary", "Today (8:00 PM)"
+                          )
+                      }
+                  }
+                  ReportDetailScreen(
+                      report = reportData,
+                      bodySp = bodySp,
+                      titleSp = titleSp,
+                      onSwitchType = { activeReportType = it },
+                      onDownloadPdf = {
+                          scope.launch {
+                              statusMessage = saveReportPdfToDownloads(context, reportData)
+                              activeReportType = null
+                          }
+                      },
+                      onBack = { activeReportType = null }
+                  )
+                  return
+              }
 
               if (sortingNow && unsorted.isNotEmpty()) {
                   UnsortedReviewView(
                       queue = unsorted,
+                      bodySp = bodySp,
                       onPick = { code, bucket, label ->
                           scope.launch { dao.setBucket(code, bucket, label) }
                       },
                       onExit = { sortingNow = false }
+                  )
+                  return
+              }
+
+              if (showAccessibilitySheet) {
+                  AccessibilityScreen(
+                      themeChoice = themeChoice,
+                      onThemeChoiceChange = onThemeChoiceChange,
+                      largeText = largeText,
+                      onLargeTextChange = onLargeTextChange,
+                      onTestBell = {
+                          val sample = buildPeriodSummary(entries, 1, "Today")
+                          triggerAlarmBellNotification(context, "PesaLedger Alarm Bell", sample, 9199, REMINDER_TYPE_NIGHTLY)
+                          statusMessage = "Alarm bell tested"
+                      },
+                      onBack = { showAccessibilitySheet = false }
                   )
                   return
               }
@@ -807,89 +970,63 @@ jobs:
                           horizontalArrangement = Arrangement.SpaceBetween
                       ) {
                           Column {
-                              Text("PesaLedger", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-                              Text("Latest M-Pesa Balance: KES ${"%,.0f".format(snapshot.latestBalance)}")
+                              Text(
+                                  "PesaLedger",
+                                  fontSize = if (largeText) 28.sp else 24.sp,
+                                  fontWeight = FontWeight.Bold
+                              )
+                              Text(
+                                  if (isBusiness) "Business Mode" else "Personal Mode",
+                                  fontSize = bodySp,
+                                  color = MaterialTheme.colorScheme.primary
+                              )
                           }
-                          FilledTonalButton(onClick = { onToggleTheme(!darkTheme) }) {
-                              Text(if (darkTheme) "Light Mode" else "Dark Mode")
+                          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                              FilledTonalButton(onClick = { activeReportType = REMINDER_TYPE_NIGHTLY }) {
+                                  Text("Reports", fontSize = bodySp)
+                              }
+                              Box {
+                                  FilledTonalButton(onClick = { showMoreMenu = true }) {
+                                      Text("More", fontSize = bodySp)
+                                  }
+                                  DropdownMenu(
+                                      expanded = showMoreMenu,
+                                      onDismissRequest = { showMoreMenu = false }
+                                  ) {
+                                      DropdownMenuItem(
+                                          text = { Text("Accessibility", fontSize = bodySp) },
+                                          onClick = {
+                                              showMoreMenu = false
+                                              showAccessibilitySheet = true
+                                          }
+                                      )
+                                      DropdownMenuItem(
+                                          text = { Text("Daily, Weekly & Monthly PDFs", fontSize = bodySp) },
+                                          onClick = {
+                                              showMoreMenu = false
+                                              activeReportType = REMINDER_TYPE_NIGHTLY
+                                          }
+                                      )
+                                  }
+                              }
                           }
                       }
+                      Text("Balance: KES ${"%,.0f".format(snapshot.latestBalance)}", fontSize = bodySp)
                       statusMessage?.let {
-                          Spacer(modifier = Modifier.height(6.dp))
-                          Text(it, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+                          Spacer(modifier = Modifier.height(4.dp))
+                          Text(it, fontSize = bodySp, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
                       }
                   }
 
-                  if (snapshot.unsortedCount > 0) {
+                  if (isBusiness && snapshot.unsortedCount > 0) {
                       item {
                           Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
                               Row(
                                   modifier = Modifier.fillMaxWidth().padding(14.dp),
                                   horizontalArrangement = Arrangement.SpaceBetween
                               ) {
-                                  Text("Review older payments (${snapshot.unsortedCount})", fontWeight = FontWeight.SemiBold)
-                                  Button(onClick = { sortingNow = true }) { Text("Open") }
-                              }
-                          }
-                      }
-                  }
-
-                  if (snapshot.warnPersonalEatingStock && currentMode != UsageMode.PERSONAL_ONLY) {
-                      item {
-                          Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
-                              Text(
-                                  "Careful: Personal spending (KES ${snapshot.personalSpent.toInt()}) is taking most of your business profit. Protect your restock money!",
-                                  modifier = Modifier.padding(14.dp)
-                              )
-                          }
-                      }
-                  }
-
-                  if (currentMode != UsageMode.PERSONAL_ONLY) {
-                      item {
-                          ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                              Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                  Text("My Business", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                                  LineItem("Money In (Sales)", snapshot.businessIn)
-                                  LineItem("Stock & Costs", -snapshot.businessOut)
-                                  LineItem("M-Pesa Charges", -snapshot.businessFees)
-                                  HorizontalDivider()
-                                  LineItem("My Real Profit", snapshot.netBusinessProfit, bold = true)
-                                  if (snapshot.fulizaBalance > 0) {
-                                      LineItem("Fuliza Owed", snapshot.fulizaBalance)
-                                  }
-                              }
-                          }
-                      }
-                  }
-
-                  item {
-                      ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                          Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                              Text("My Personal Spending", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                              LineItem("Total Personal Spent", snapshot.personalSpent, bold = true)
-                          }
-                      }
-                  }
-
-                  item {
-                      ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                          Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                              Text("Built-In Alarm Schedule", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                              Text("• Nightly: Every day at 8:00 PM")
-                              Text("• Weekly: Every Sunday at 8:00 PM")
-                              Text("• Monthly: Last day of the month at 7:00 PM")
-                              Text("Custom bell sound • Always active offline", style = MaterialTheme.typography.bodyMedium)
-                              Spacer(modifier = Modifier.height(4.dp))
-                              OutlinedButton(
-                                  onClick = {
-                                      val sample = buildPeriodSummary(entries, 1, "Today Preview")
-                                      triggerAlarmBellNotification(context, "PesaLedger Alarm Bell", sample, 9199)
-                                      statusMessage = "Played custom alarm bell preview"
-                                  },
-                                  modifier = Modifier.fillMaxWidth()
-                              ) {
-                                  Text("Test Custom Alarm Bell")
+                                  Text("Unsorted payments: ${snapshot.unsortedCount}", fontSize = bodySp, fontWeight = FontWeight.SemiBold)
+                                  Button(onClick = { sortingNow = true }) { Text("Sort", fontSize = bodySp) }
                               }
                           }
                       }
@@ -898,39 +1035,58 @@ jobs:
                   item {
                       ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                           Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                              Text("Deni (Owed to Me)", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                              OutlinedTextField(
-                                  value = customerInput,
-                                  onValueChange = { customerInput = it },
-                                  label = { Text("Customer name") },
-                                  modifier = Modifier.fillMaxWidth()
+                              Text(
+                                  if (isBusiness) "Business Summary" else "Personal Summary",
+                                  fontSize = titleSp,
+                                  fontWeight = FontWeight.Bold
                               )
-                              OutlinedTextField(
-                                  value = amountInput,
-                                  onValueChange = { amountInput = it },
-                                  label = { Text("Amount (KES)") },
-                                  modifier = Modifier.fillMaxWidth()
-                              )
-                              Button(onClick = {
-                                  val amt = amountInput.toDoubleOrNull()
-                                  if (customerInput.isNotBlank() && amt != null && amt > 0) {
-                                      scope.launch {
-                                          dao.addDeni(DeniRecord(customerName = customerInput.trim(), amountOwed = amt))
-                                          customerInput = ""
-                                          amountInput = ""
+                              SimpleRow("Money In", snapshot.moneyIn, bodySp)
+                              SimpleRow("Money Out", snapshot.moneyOut, bodySp)
+                              SimpleRow("M-Pesa Charges", snapshot.fees, bodySp)
+                              HorizontalDivider()
+                              SimpleRow("Net Left", snapshot.netLeft, bodySp, bold = true)
+                          }
+                      }
+                  }
+
+                  if (isBusiness) {
+                      item {
+                          ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                              Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                  Text("Deni (Who Owes Me)", fontSize = titleSp, fontWeight = FontWeight.Bold)
+                                  OutlinedTextField(
+                                      value = customerInput,
+                                      onValueChange = { customerInput = it },
+                                      label = { Text("Customer name", fontSize = bodySp) },
+                                      modifier = Modifier.fillMaxWidth()
+                                  )
+                                  OutlinedTextField(
+                                      value = amountInput,
+                                      onValueChange = { amountInput = it },
+                                      label = { Text("Amount (KES)", fontSize = bodySp) },
+                                      modifier = Modifier.fillMaxWidth()
+                                  )
+                                  Button(onClick = {
+                                      val amt = amountInput.toDoubleOrNull()
+                                      if (customerInput.isNotBlank() && amt != null && amt > 0) {
+                                          scope.launch {
+                                              dao.addDeni(DeniRecord(customerName = customerInput.trim(), amountOwed = amt))
+                                              customerInput = ""
+                                              amountInput = ""
+                                          }
                                       }
+                                  }) {
+                                      Text("Save Deni", fontSize = bodySp)
                                   }
-                              }) {
-                                  Text("Save Deni")
-                              }
-                              openDeni.forEach { debt ->
-                                  Row(
-                                      modifier = Modifier.fillMaxWidth(),
-                                      horizontalArrangement = Arrangement.SpaceBetween
-                                  ) {
-                                      Text("${debt.customerName}: KES ${debt.amountOwed.toInt()}")
-                                      TextButton(onClick = { scope.launch { dao.markDeniPaid(debt.id) } }) {
-                                          Text("Paid")
+                                  openDeni.forEach { debt ->
+                                      Row(
+                                          modifier = Modifier.fillMaxWidth(),
+                                          horizontalArrangement = Arrangement.SpaceBetween
+                                      ) {
+                                          Text("${debt.customerName}: KES ${debt.amountOwed.toInt()}", fontSize = bodySp)
+                                          TextButton(onClick = { scope.launch { dao.markDeniPaid(debt.id) } }) {
+                                              Text("Paid", fontSize = bodySp)
+                                          }
                                       }
                                   }
                               }
@@ -939,42 +1095,166 @@ jobs:
                   }
 
                   item {
-                      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                          OutlinedButton(
-                              onClick = { scope.launch { statusMessage = exportLocalBackup(context, entries) } },
-                              modifier = Modifier.weight(1f)
-                          ) {
-                              Text("Save Backup")
-                          }
-                          OutlinedButton(
-                              onClick = { scope.launch { statusMessage = restoreLocalBackup(context) } },
-                              modifier = Modifier.weight(1f)
-                          ) {
-                              Text("Restore Backup")
-                          }
-                      }
+                      Text("Recent M-Pesa", fontSize = titleSp, fontWeight = FontWeight.Bold)
                   }
 
-                  items(entries.take(25)) { item ->
+                  items(entries.take(20)) { item ->
                       ListItem(
-                          headlineContent = { Text("${item.party} • KES ${item.amount.toInt()}") },
-                          supportingContent = { Text("${item.bucket.name} • ${item.categoryLabel} • Fee KES ${item.fee.toInt()}") }
+                          headlineContent = { Text("${item.party} • KES ${item.amount.toInt()}", fontSize = bodySp) },
+                          supportingContent = { Text("${item.categoryLabel} • Fee KES ${item.fee.toInt()}", fontSize = bodySp) }
                       )
                   }
               }
           }
 
           @Composable
-          private fun LineItem(label: String, value: Double, bold: Boolean = false) {
+          private fun ReportDetailScreen(
+              report: SimpleReportData,
+              bodySp: androidx.compose.ui.unit.TextUnit,
+              titleSp: androidx.compose.ui.unit.TextUnit,
+              onSwitchType: (String) -> Unit,
+              onDownloadPdf: () -> Unit,
+              onBack: () -> Unit
+          ) {
+              LazyColumn(
+                  modifier = Modifier.fillMaxSize().padding(20.dp),
+                  verticalArrangement = Arrangement.spacedBy(12.dp)
+              ) {
+                  item {
+                      Text(report.title, fontSize = titleSp, fontWeight = FontWeight.Bold)
+                      Text(report.periodText, fontSize = bodySp)
+                      Spacer(modifier = Modifier.height(6.dp))
+                      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                          FilterChip(
+                              selected = report.title.startsWith("Daily"),
+                              onClick = { onSwitchType(REMINDER_TYPE_NIGHTLY) },
+                              label = { Text("Daily", fontSize = bodySp) }
+                          )
+                          FilterChip(
+                              selected = report.title.startsWith("Weekly"),
+                              onClick = { onSwitchType(REMINDER_TYPE_WEEKLY) },
+                              label = { Text("Weekly", fontSize = bodySp) }
+                          )
+                          FilterChip(
+                              selected = report.title.startsWith("Monthly"),
+                              onClick = { onSwitchType(REMINDER_TYPE_MONTHLY) },
+                              label = { Text("Monthly", fontSize = bodySp) }
+                          )
+                      }
+                  }
+
+                  item {
+                      ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                          Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                              SimpleRow("Money In", report.moneyIn, bodySp)
+                              SimpleRow("Money Out", report.moneyOut, bodySp)
+                              SimpleRow("M-Pesa Charges", report.fees, bodySp)
+                              HorizontalDivider()
+                              SimpleRow("Net Left", report.netLeft, bodySp, bold = true)
+                              SimpleRow("Balance", report.latestBalance, bodySp, bold = true)
+                          }
+                      }
+                  }
+
+                  item {
+                      ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                          Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                              Text("Who Got Paid", fontSize = titleSp, fontWeight = FontWeight.Bold)
+                              if (report.paidLines.isEmpty()) {
+                                  Text("No money paid out yet.", fontSize = bodySp)
+                              } else {
+                                  report.paidLines.forEach { line ->
+                                      Text("• $line", fontSize = bodySp)
+                                  }
+                              }
+                          }
+                      }
+                  }
+
+                  item {
+                      Button(
+                          onClick = onDownloadPdf,
+                          modifier = Modifier.fillMaxWidth().height(54.dp)
+                      ) {
+                          Text("Download PDF", fontSize = bodySp, fontWeight = FontWeight.Bold)
+                      }
+                      Spacer(modifier = Modifier.height(8.dp))
+                      OutlinedButton(
+                          onClick = onBack,
+                          modifier = Modifier.fillMaxWidth().height(48.dp)
+                      ) {
+                          Text("Back", fontSize = bodySp)
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          private fun AccessibilityScreen(
+              themeChoice: ThemeChoice,
+              onThemeChoiceChange: (ThemeChoice) -> Unit,
+              largeText: Boolean,
+              onLargeTextChange: (Boolean) -> Unit,
+              onTestBell: () -> Unit,
+              onBack: () -> Unit
+          ) {
+              val bodySp = if (largeText) 18.sp else 15.sp
+              val titleSp = if (largeText) 22.sp else 19.sp
+
+              Column(
+                  modifier = Modifier.fillMaxSize().padding(20.dp),
+                  verticalArrangement = Arrangement.spacedBy(12.dp)
+              ) {
+                  Text("Accessibility", fontSize = titleSp, fontWeight = FontWeight.Bold)
+                  Text("Theme follows your phone system by default.", fontSize = bodySp)
+
+                  ThemeChoice.entries.forEach { choice ->
+                      val label = when (choice) {
+                          ThemeChoice.SYSTEM -> "System Theme (Default)"
+                          ThemeChoice.DARK -> "Dark Theme"
+                          ThemeChoice.LIGHT -> "Light Theme"
+                      }
+                      FilterChip(
+                          selected = themeChoice == choice,
+                          onClick = { onThemeChoiceChange(choice) },
+                          label = { Text(label, fontSize = bodySp) },
+                          modifier = Modifier.fillMaxWidth()
+                      )
+                  }
+
+                  Row(
+                      modifier = Modifier.fillMaxWidth(),
+                      horizontalArrangement = Arrangement.SpaceBetween
+                  ) {
+                      Text("Large Text", fontSize = bodySp)
+                      Switch(checked = largeText, onCheckedChange = onLargeTextChange)
+                  }
+
+                  Text("Alarms: Daily 8:00 PM • Weekly Sun 8:00 PM • Month-End 7:00 PM", fontSize = bodySp)
+
+                  OutlinedButton(onClick = onTestBell, modifier = Modifier.fillMaxWidth()) {
+                      Text("Test Alarm Bell", fontSize = bodySp)
+                  }
+
+                  Spacer(modifier = Modifier.weight(1f))
+                  Button(onClick = onBack, modifier = Modifier.fillMaxWidth().height(52.dp)) {
+                      Text("Back", fontSize = bodySp)
+                  }
+              }
+          }
+
+          @Composable
+          private fun SimpleRow(label: String, value: Double, fontSize: androidx.compose.ui.unit.TextUnit, bold: Boolean = false) {
               Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                  Text(label, fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal)
-                  Text("KES ${"%,.0f".format(value)}", fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal)
+                  Text(label, fontSize = fontSize, fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal)
+                  Text("KES ${"%,.0f".format(value)}", fontSize = fontSize, fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal)
               }
           }
 
           @Composable
           fun UnsortedReviewView(
               queue: List<TransactionRecord>,
+              bodySp: androidx.compose.ui.unit.TextUnit,
               onPick: (String, MoneyBucket, String) -> Unit,
               onExit: () -> Unit
           ) {
@@ -988,31 +1268,35 @@ jobs:
                   modifier = Modifier.fillMaxSize().padding(20.dp),
                   verticalArrangement = Arrangement.spacedBy(14.dp)
               ) {
-                  Text("Sort Payments (${queue.size} left)", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                  Text("Sort Payment (${queue.size} left)", fontSize = bodySp, fontWeight = FontWeight.Bold)
                   ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                       Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                          Text("KES ${"%,.0f".format(item.amount)}", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
-                          Text(item.party, style = MaterialTheme.typography.titleMedium)
-                          Text("M-Pesa Fee: KES ${item.fee.toInt()}")
+                          Text("KES ${"%,.0f".format(item.amount)}", fontSize = 28.sp, fontWeight = FontWeight.Bold)
+                          Text(item.party, fontSize = bodySp)
+                          Text("Fee: KES ${item.fee.toInt()}", fontSize = bodySp)
                       }
                   }
                   Button(
-                      onClick = { onPick(item.txCode, MoneyBucket.BUSINESS, if (item.flowKind == FlowKind.IN) "Business Sale" else "Business Stock") },
+                      onClick = { onPick(item.txCode, MoneyBucket.BUSINESS, if (item.flowKind == FlowKind.IN) "Business In" else "Business Out") },
                       modifier = Modifier.fillMaxWidth().height(52.dp)
                   ) {
-                      Text("Business")
+                      Text("Business", fontSize = bodySp)
                   }
                   OutlinedButton(
                       onClick = { onPick(item.txCode, MoneyBucket.PERSONAL, "Personal") },
                       modifier = Modifier.fillMaxWidth().height(52.dp)
                   ) {
-                      Text("Personal")
+                      Text("Personal", fontSize = bodySp)
                   }
-                  TextButton(onClick = onExit) { Text("Done for Now") }
+                  TextButton(onClick = onExit) { Text("Done", fontSize = bodySp) }
               }
           }
 
-          suspend fun scanLast30Days(context: Context, mode: UsageMode) = withContext(Dispatchers.IO) {
+          suspend fun scanLast30Days(
+              context: Context,
+              role: AccountRole,
+              channel: BusinessChannel
+          ) = withContext(Dispatchers.IO) {
               val cutoff = System.currentTimeMillis() - (30L * 24 * 60 * 60 * 1000)
               val found = mutableListOf<TransactionRecord>()
 
@@ -1030,9 +1314,9 @@ jobs:
                       val parsed = SmsParser.parse(addr, body, date) ?: continue
 
                       val bucket = when {
-                          mode == UsageMode.PERSONAL_ONLY -> MoneyBucket.PERSONAL
-                          mode == UsageMode.SEPARATE_POCHI_TILL && parsed.isMerchantChannel -> MoneyBucket.BUSINESS
-                          mode == UsageMode.SEPARATE_POCHI_TILL && !parsed.isMerchantChannel -> MoneyBucket.PERSONAL
+                          role == AccountRole.PERSONAL -> MoneyBucket.PERSONAL
+                          channel == BusinessChannel.TILL_OR_POCHI && parsed.isTillOrPochi -> MoneyBucket.BUSINESS
+                          channel == BusinessChannel.TILL_OR_POCHI && !parsed.isTillOrPochi -> MoneyBucket.PERSONAL
                           else -> MoneyBucket.UNSORTED
                       }
                       found.add(
@@ -1055,55 +1339,6 @@ jobs:
                   PesaDatabase.open(context).ledgerDao().insertEntries(found)
               }
           }
-
-          private suspend fun exportLocalBackup(context: Context, entries: List<TransactionRecord>): String =
-              withContext(Dispatchers.IO) {
-                  val arr = JSONArray()
-                  entries.forEach { e ->
-                      arr.put(JSONObject().apply {
-                          put("txCode", e.txCode)
-                          put("flowKind", e.flowKind.name)
-                          put("amount", e.amount)
-                          put("fee", e.fee)
-                          put("balanceAfter", e.balanceAfter)
-                          put("party", e.party)
-                          put("bucket", e.bucket.name)
-                          put("categoryLabel", e.categoryLabel)
-                          put("timestamp", e.timestamp)
-                      })
-                  }
-                  val dir = context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: context.filesDir
-                  val file = File(dir, "pesaledger_backup.json")
-                  file.writeText(arr.toString())
-                  "Saved backup (${entries.size} items)"
-              }
-
-          private suspend fun restoreLocalBackup(context: Context): String =
-              withContext(Dispatchers.IO) {
-                  val dir = context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: context.filesDir
-                  val file = File(dir, "pesaledger_backup.json")
-                  if (!file.exists()) return@withContext "No local backup found yet"
-                  val arr = JSONArray(file.readText())
-                  val list = mutableListOf<TransactionRecord>()
-                  for (i in 0 until arr.length()) {
-                      val obj = arr.getJSONObject(i)
-                      list.add(
-                          TransactionRecord(
-                              txCode = obj.getString("txCode"),
-                              flowKind = FlowKind.valueOf(obj.getString("flowKind")),
-                              amount = obj.getDouble("amount"),
-                              fee = obj.getDouble("fee"),
-                              balanceAfter = obj.getDouble("balanceAfter"),
-                              party = obj.getString("party"),
-                              bucket = MoneyBucket.valueOf(obj.getString("bucket")),
-                              categoryLabel = obj.getString("categoryLabel"),
-                              timestamp = obj.getLong("timestamp")
-                          )
-                      )
-                  }
-                  PesaDatabase.open(context).ledgerDao().insertEntries(list)
-                  "Restored ${list.size} items"
-              }
           EOF
 
           cat << 'EOF' > app/src/main/java/com/pesaledger/MainActivity.kt
@@ -1111,6 +1346,7 @@ jobs:
 
           import android.Manifest
           import android.content.Context
+          import android.content.Intent
           import android.content.pm.PackageManager
           import android.os.Build
           import android.os.Bundle
@@ -1118,6 +1354,7 @@ jobs:
           import androidx.activity.compose.rememberLauncherForActivityResult
           import androidx.activity.compose.setContent
           import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.isSystemInDarkTheme
           import androidx.compose.foundation.layout.*
           import androidx.compose.material3.*
           import androidx.compose.runtime.*
@@ -1129,40 +1366,69 @@ jobs:
           import androidx.core.content.ContextCompat
           import com.pesaledger.data.PesaDatabase
           import com.pesaledger.data.computeSnapshot
+          import com.pesaledger.domain.AccountRole
+          import com.pesaledger.domain.BusinessChannel
           import com.pesaledger.domain.FlowKind
-          import com.pesaledger.domain.UsageMode
+          import com.pesaledger.domain.ThemeChoice
           import com.pesaledger.receiver.ensureDefaultAlarmsScheduled
           import com.pesaledger.ui.PesaLedgerHome
           import com.pesaledger.ui.scanLast30Days
 
           class MainActivity : ComponentActivity() {
+              private var initialReportType by mutableStateOf<String?>(null)
+
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
+                  initialReportType = intent?.getStringExtra("open_report_type")
                   ensureDefaultAlarmsScheduled(this)
                   setContent {
                       val context = LocalContext.current
                       val prefs = remember { context.getSharedPreferences("pesaledger_prefs", Context.MODE_PRIVATE) }
-                      var darkTheme by remember { mutableStateOf(prefs.getBoolean("dark_theme", false)) }
+                      val systemDark = isSystemInDarkTheme()
 
-                      val colorScheme = if (darkTheme) darkColorScheme() else lightColorScheme()
+                      var themeChoice by remember {
+                          mutableStateOf(ThemeChoice.valueOf(prefs.getString("theme_choice", ThemeChoice.SYSTEM.name)!!))
+                      }
+                      var largeText by remember { mutableStateOf(prefs.getBoolean("large_text", false)) }
+
+                      val useDark = when (themeChoice) {
+                          ThemeChoice.SYSTEM -> systemDark
+                          ThemeChoice.DARK -> true
+                          ThemeChoice.LIGHT -> false
+                      }
+                      val colorScheme = if (useDark) darkColorScheme() else lightColorScheme()
 
                       MaterialTheme(colorScheme = colorScheme) {
-                          FirstLaunchFlow(
-                              darkTheme = darkTheme,
-                              onToggleTheme = { enabled ->
-                                  darkTheme = enabled
-                                  prefs.edit().putBoolean("dark_theme", enabled).apply()
-                              }
+                          SetupAndHomeFlow(
+                              themeChoice = themeChoice,
+                              onThemeChoiceChange = { choice ->
+                                  themeChoice = choice
+                                  prefs.edit().putString("theme_choice", choice.name).apply()
+                              },
+                              largeText = largeText,
+                              onLargeTextChange = { enabled ->
+                                  largeText = enabled
+                                  prefs.edit().putBoolean("large_text", enabled).apply()
+                              },
+                              initialReportType = initialReportType
                           )
                       }
                   }
               }
+
+              override fun onNewIntent(intent: Intent) {
+                  super.onNewIntent(intent)
+                  initialReportType = intent.getStringExtra("open_report_type")
+              }
           }
 
           @Composable
-          fun FirstLaunchFlow(
-              darkTheme: Boolean,
-              onToggleTheme: (Boolean) -> Unit
+          fun SetupAndHomeFlow(
+              themeChoice: ThemeChoice,
+              onThemeChoiceChange: (ThemeChoice) -> Unit,
+              largeText: Boolean,
+              onLargeTextChange: (Boolean) -> Unit,
+              initialReportType: String?
           ) {
               val context = LocalContext.current
               val prefs = remember { context.getSharedPreferences("pesaledger_prefs", Context.MODE_PRIVATE) }
@@ -1183,12 +1449,18 @@ jobs:
                           PackageManager.PERMISSION_GRANTED
                   )
               }
-              var modeChosen by remember { mutableStateOf(prefs.getBoolean("mode_chosen", false)) }
-              var selectedMode by remember {
-                  mutableStateOf(UsageMode.valueOf(prefs.getString("usage_mode", UsageMode.SINGLE_MPESA.name)!!))
+              var roleChosen by remember { mutableStateOf(prefs.getBoolean("role_chosen", false)) }
+              var selectedRole by remember {
+                  mutableStateOf(AccountRole.valueOf(prefs.getString("account_role", AccountRole.BUSINESS.name)!!))
+              }
+              var channelChosen by remember { mutableStateOf(prefs.getBoolean("channel_chosen", false)) }
+              var selectedChannel by remember {
+                  mutableStateOf(BusinessChannel.valueOf(prefs.getString("business_channel", BusinessChannel.NORMAL_MPESA.name)!!))
               }
               var scanned by remember { mutableStateOf(prefs.getBoolean("scanned_30d", false)) }
               var showSummary by remember { mutableStateOf(false) }
+
+              val setupComplete = granted && roleChosen && (selectedRole == AccountRole.PERSONAL || channelChosen)
 
               val launcher = rememberLauncherForActivityResult(
                   ActivityResultContracts.RequestMultiplePermissions()
@@ -1196,9 +1468,9 @@ jobs:
                   granted = res[Manifest.permission.READ_SMS] == true
               }
 
-              LaunchedEffect(granted, modeChosen, scanned) {
-                  if (granted && modeChosen && !scanned) {
-                      scanLast30Days(context, selectedMode)
+              LaunchedEffect(setupComplete, scanned) {
+                  if (setupComplete && !scanned) {
+                      scanLast30Days(context, selectedRole, selectedChannel)
                       prefs.edit().putBoolean("scanned_30d", true).apply()
                       scanned = true
                       showSummary = true
@@ -1215,60 +1487,88 @@ jobs:
                           ) {
                               Text("PesaLedger", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
                               Spacer(modifier = Modifier.height(12.dp))
-                              Text("100% offline M-Pesa profit & personal tracker. Scans your last 30 days automatically.")
+                              Text("Offline M-Pesa tracker for Personal or Business use.")
                               Spacer(modifier = Modifier.height(20.dp))
                               Button(
                                   onClick = { launcher.launch(perms) },
                                   modifier = Modifier.fillMaxWidth().height(54.dp)
                               ) {
-                                  Text("Allow Permissions & Continue")
+                                  Text("Allow SMS & Notifications")
                               }
                           }
                       }
                   }
-                  !modeChosen -> {
+                  !roleChosen -> {
                       Surface(modifier = Modifier.fillMaxSize()) {
                           Column(
                               modifier = Modifier.fillMaxSize().padding(24.dp),
                               verticalArrangement = Arrangement.spacedBy(12.dp)
                           ) {
-                              Text("Choose How You Use M-Pesa", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                              Text("Pick where you belong first so your screen stays clean.")
+                              Text("Personal or Business?", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                              Text("Choose one so your screen stays simple.")
 
-                              ModeChoiceCard(
-                                  title = "One M-Pesa for Business & Personal",
-                                  subtitle = "Prompts Business vs. Personal on new payments",
-                                  onSelect = {
-                                      selectedMode = UsageMode.SINGLE_MPESA
+                              ChoiceCard(
+                                  title = "Personal Use",
+                                  subtitle = "Shows personal money only (hides business & Deni)",
+                                  onClick = {
+                                      selectedRole = AccountRole.PERSONAL
                                       prefs.edit()
-                                          .putString("usage_mode", UsageMode.SINGLE_MPESA.name)
-                                          .putBoolean("mode_chosen", true)
+                                          .putString("account_role", AccountRole.PERSONAL.name)
+                                          .putBoolean("role_chosen", true)
+                                          .putBoolean("channel_chosen", true)
                                           .apply()
-                                      modeChosen = true
+                                      roleChosen = true
+                                      channelChosen = true
                                   }
                               )
-                              ModeChoiceCard(
-                                  title = "Separate Pochi / Till for Business",
-                                  subtitle = "Routes Pochi/Till to Business automatically",
-                                  onSelect = {
-                                      selectedMode = UsageMode.SEPARATE_POCHI_TILL
+                              ChoiceCard(
+                                  title = "Business Use",
+                                  subtitle = "Tracks business money, Deni, and profit",
+                                  onClick = {
+                                      selectedRole = AccountRole.BUSINESS
                                       prefs.edit()
-                                          .putString("usage_mode", UsageMode.SEPARATE_POCHI_TILL.name)
-                                          .putBoolean("mode_chosen", true)
+                                          .putString("account_role", AccountRole.BUSINESS.name)
+                                          .putBoolean("role_chosen", true)
+                                          .putBoolean("channel_chosen", false)
                                           .apply()
-                                      modeChosen = true
+                                      roleChosen = true
+                                      channelChosen = false
                                   }
                               )
-                              ModeChoiceCard(
-                                  title = "Personal Use Only",
-                                  subtitle = "Tracks personal spending and balance without business profit",
-                                  onSelect = {
-                                      selectedMode = UsageMode.PERSONAL_ONLY
+                          }
+                      }
+                  }
+                  selectedRole == AccountRole.BUSINESS && !channelChosen -> {
+                      Surface(modifier = Modifier.fillMaxSize()) {
+                          Column(
+                              modifier = Modifier.fillMaxSize().padding(24.dp),
+                              verticalArrangement = Arrangement.spacedBy(12.dp)
+                          ) {
+                              Text("Till or Pochi la Biashara?", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                              Text("How do customers pay your business?")
+
+                              ChoiceCard(
+                                  title = "Till or Pochi la Biashara",
+                                  subtitle = "Auto-sorts Till & Pochi payments to Business",
+                                  onClick = {
+                                      selectedChannel = BusinessChannel.TILL_OR_POCHI
                                       prefs.edit()
-                                          .putString("usage_mode", UsageMode.PERSONAL_ONLY.name)
-                                          .putBoolean("mode_chosen", true)
+                                          .putString("business_channel", BusinessChannel.TILL_OR_POCHI.name)
+                                          .putBoolean("channel_chosen", true)
                                           .apply()
-                                      modeChosen = true
+                                      channelChosen = true
+                                  }
+                              )
+                              ChoiceCard(
+                                  title = "Normal M-Pesa",
+                                  subtitle = "Asks Business or Personal on payments",
+                                  onClick = {
+                                      selectedChannel = BusinessChannel.NORMAL_MPESA
+                                      prefs.edit()
+                                          .putString("business_channel", BusinessChannel.NORMAL_MPESA.name)
+                                          .putBoolean("channel_chosen", true)
+                                          .apply()
+                                      channelChosen = true
                                   }
                               )
                           }
@@ -1280,17 +1580,26 @@ jobs:
                       }
                   }
                   showSummary -> {
-                      ThirtyDayReportScreen(onOpenApp = { showSummary = false })
+                      ThirtyDaySummary(
+                          businessOnly = selectedRole == AccountRole.BUSINESS,
+                          onOpenApp = { showSummary = false }
+                      )
                   }
                   else -> {
-                      PesaLedgerHome(darkTheme = darkTheme, onToggleTheme = onToggleTheme)
+                      PesaLedgerHome(
+                          themeChoice = themeChoice,
+                          onThemeChoiceChange = onThemeChoiceChange,
+                          largeText = largeText,
+                          onLargeTextChange = onLargeTextChange,
+                          initialReportType = initialReportType
+                      )
                   }
               }
           }
 
           @Composable
-          private fun ModeChoiceCard(title: String, subtitle: String, onSelect: () -> Unit) {
-              ElevatedCard(onClick = onSelect, modifier = Modifier.fillMaxWidth()) {
+          private fun ChoiceCard(title: String, subtitle: String, onClick: () -> Unit) {
+              ElevatedCard(onClick = onClick, modifier = Modifier.fillMaxWidth()) {
                   Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                       Text(title, fontWeight = FontWeight.Bold)
                       Text(subtitle, style = MaterialTheme.typography.bodyMedium)
@@ -1299,10 +1608,10 @@ jobs:
           }
 
           @Composable
-          private fun ThirtyDayReportScreen(onOpenApp: () -> Unit) {
+          private fun ThirtyDaySummary(businessOnly: Boolean, onOpenApp: () -> Unit) {
               val context = LocalContext.current
               val entries by PesaDatabase.open(context).ledgerDao().watchEntries().collectAsState(initial = emptyList())
-              val snap = remember(entries) { computeSnapshot(entries) }
+              val snap = remember(entries, businessOnly) { computeSnapshot(entries, businessOnly = businessOnly) }
               val moneyIn = entries.filter { it.flowKind == FlowKind.IN }.sumOf { it.amount }
               val moneyOut = entries.filter { it.flowKind == FlowKind.OUT }.sumOf { it.amount }
               val fees = entries.sumOf { it.fee }
@@ -1312,19 +1621,18 @@ jobs:
                       modifier = Modifier.fillMaxSize().padding(20.dp),
                       verticalArrangement = Arrangement.spacedBy(12.dp)
                   ) {
-                      Text("Last 30 Days Summary", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                      Text("Transactions found: ${entries.size}")
+                      Text("Last 30 Days", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                       ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                           Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                               Text("Money In: KES ${"%,.0f".format(moneyIn)}")
                               Text("Money Out: KES ${"%,.0f".format(moneyOut)}")
                               Text("M-Pesa Charges: KES ${"%,.0f".format(fees)}", fontWeight = FontWeight.Bold)
-                              Text("Latest Balance: KES ${"%,.0f".format(snap.latestBalance)}", fontWeight = FontWeight.Bold)
+                              Text("Balance: KES ${"%,.0f".format(snap.latestBalance)}", fontWeight = FontWeight.Bold)
                           }
                       }
                       Spacer(modifier = Modifier.weight(1f))
                       Button(onClick = onOpenApp, modifier = Modifier.fillMaxWidth().height(54.dp)) {
-                          Text("Continue to Ledger")
+                          Text("Open PesaLedger")
                       }
                   }
               }
