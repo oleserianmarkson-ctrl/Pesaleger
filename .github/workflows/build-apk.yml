@@ -34,6 +34,32 @@ jobs:
           mkdir -p app/src/main/java/com/pesaledger/receiver
           mkdir -p app/src/main/java/com/pesaledger/ui
           mkdir -p app/src/main/res/values
+          mkdir -p app/src/main/res/raw
+
+          python3 - << 'PYEOF'
+          import math, struct, wave
+
+          sample_rate = 22050
+          duration = 1.1
+          notes = [587.33, 783.99, 987.77]  # D5 -> G5 -> B5 distinct bell triad
+          frames = bytearray()
+
+          for i in range(int(sample_rate * duration)):
+              t = i / sample_rate
+              idx = min(int(t / (duration / len(notes))), len(notes) - 1)
+              local_t = t - idx * (duration / len(notes))
+              freq = notes[idx]
+              env = math.exp(-5.5 * local_t)
+              sample = 0.65 * env * (math.sin(2 * math.pi * freq * t) + 0.35 * math.sin(4 * math.pi * freq * t))
+              val = max(-32767, min(32767, int(sample * 32767)))
+              frames.extend(struct.pack("<h", val))
+
+          with wave.open("app/src/main/res/raw/pesaledger_bell.wav", "wb") as wf:
+              wf.setnchannels(1)
+              wf.setsampwidth(2)
+              wf.setframerate(sample_rate)
+              wf.writeframes(bytes(frames))
+          PYEOF
 
           cat << 'EOF' > settings.gradle.kts
           pluginManagement {
@@ -86,8 +112,8 @@ jobs:
                   applicationId = "com.pesaledger"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 4
+                  versionName = "1.3"
               }
 
               buildTypes {
@@ -165,6 +191,11 @@ jobs:
 
                   <receiver
                       android:name=".receiver.QuickTagReceiver"
+                      android:enabled="true"
+                      android:exported="false" />
+
+                  <receiver
+                      android:name=".receiver.ReminderAlarmReceiver"
                       android:enabled="true"
                       android:exported="false" />
               </application>
@@ -320,6 +351,9 @@ jobs:
               @Query("SELECT * FROM ledger_entries ORDER BY timestamp DESC")
               fun watchEntries(): Flow<List<TransactionRecord>>
 
+              @Query("SELECT * FROM ledger_entries ORDER BY timestamp DESC")
+              suspend fun getAllEntriesOnce(): List<TransactionRecord>
+
               @Query("SELECT * FROM ledger_entries WHERE bucket = 'UNSORTED' ORDER BY timestamp DESC")
               fun watchUnsorted(): Flow<List<TransactionRecord>>
 
@@ -387,12 +421,26 @@ jobs:
                   unsortedCount = entries.count { it.bucket == MoneyBucket.UNSORTED }
               )
           }
+
+          fun buildPeriodSummary(entries: List<TransactionRecord>, windowDays: Int, label: String): String {
+              val cutoff = System.currentTimeMillis() - (windowDays.toLong() * 24L * 60L * 60L * 1000L)
+              val slice = entries.filter { it.timestamp >= cutoff }
+              val added = slice.filter { it.flowKind == FlowKind.IN }.sumOf { it.amount }
+              val removedItems = slice.filter { it.flowKind == FlowKind.OUT }
+              val removed = removedItems.sumOf { it.amount }
+              val fees = slice.sumOf { it.fee }
+              val balance = entries.firstOrNull()?.balanceAfter ?: 0.0
+              val recipients = removedItems.take(3).joinToString(", ") { "${it.party} (${it.amount.toInt()})" }
+                  .ifBlank { "None" }
+              return "$label: In KES ${added.toInt()} | Out KES ${removed.toInt()} | Fees KES ${fees.toInt()} | Paid: $recipients | Bal: KES ${balance.toInt()}"
+          }
           EOF
 
           cat << 'EOF' > app/src/main/java/com/pesaledger/receiver/IncomingMpesaReceiver.kt
           package com.pesaledger.receiver
 
           import android.Manifest
+          import android.app.AlarmManager
           import android.app.NotificationChannel
           import android.app.NotificationManager
           import android.app.PendingIntent
@@ -400,12 +448,16 @@ jobs:
           import android.content.Context
           import android.content.Intent
           import android.content.pm.PackageManager
+          import android.media.AudioAttributes
+          import android.net.Uri
           import android.provider.Telephony
           import androidx.core.app.ActivityCompat
           import androidx.core.app.NotificationCompat
           import androidx.core.app.NotificationManagerCompat
+          import com.pesaledger.R
           import com.pesaledger.data.PesaDatabase
           import com.pesaledger.data.TransactionRecord
+          import com.pesaledger.data.buildPeriodSummary
           import com.pesaledger.domain.FlowKind
           import com.pesaledger.domain.MoneyBucket
           import com.pesaledger.domain.SmsParser
@@ -413,6 +465,11 @@ jobs:
           import kotlinx.coroutines.CoroutineScope
           import kotlinx.coroutines.Dispatchers
           import kotlinx.coroutines.launch
+          import java.util.Calendar
+
+          const val REMINDER_TYPE_NIGHTLY = "NIGHTLY"
+          const val REMINDER_TYPE_WEEKLY = "WEEKLY"
+          const val REMINDER_TYPE_MONTHLY = "MONTHLY"
 
           class IncomingMpesaReceiver : BroadcastReceiver() {
               override fun onReceive(context: Context, intent: Intent) {
@@ -519,12 +576,160 @@ jobs:
                   val pending = goAsync()
                   CoroutineScope(Dispatchers.IO).launch {
                       try {
-                          PesaDatabase.open(context).ledgerDao().setBucket(txCode, bucket, label)
+                          PesaDatabase.open(context).ledgerDao().setBucket(code = txCode, bucket = bucket, label = label)
                       } finally {
                           pending.finish()
                       }
                   }
               }
+          }
+
+          class ReminderAlarmReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  val type = intent.getStringExtra("reminder_type") ?: REMINDER_TYPE_NIGHTLY
+                  val pending = goAsync()
+                  CoroutineScope(Dispatchers.IO).launch {
+                      try {
+                          val entries = PesaDatabase.open(context).ledgerDao().getAllEntriesOnce()
+                          val (title, summary, notifId) = when (type) {
+                              REMINDER_TYPE_WEEKLY -> Triple(
+                                  "Weekly M-Pesa Alarm (Sun 8:00 PM)",
+                                  buildPeriodSummary(entries, 7, "Past 7 Days"),
+                                  9102
+                              )
+                              REMINDER_TYPE_MONTHLY -> Triple(
+                                  "Month-End M-Pesa Alarm (7:00 PM)",
+                                  buildPeriodSummary(entries, 30, "Month Summary"),
+                                  9103
+                              )
+                              else -> Triple(
+                                  "Nightly M-Pesa Alarm (8:00 PM)",
+                                  buildPeriodSummary(entries, 1, "Today"),
+                                  9101
+                              )
+                          }
+                          triggerAlarmBellNotification(context, title, summary, notifId)
+                          if (type == REMINDER_TYPE_MONTHLY) {
+                              scheduleNextMonthEndAlarm(context)
+                          }
+                      } finally {
+                          pending.finish()
+                      }
+                  }
+              }
+          }
+
+          fun triggerAlarmBellNotification(context: Context, title: String, message: String, notifId: Int) {
+              val channelId = "pesaledger_alarm_bell_v1"
+              val bellUri = Uri.parse("android.resource://${context.packageName}/${R.raw.pesaledger_bell}")
+              val audioAttrs = AudioAttributes.Builder()
+                  .setUsage(AudioAttributes.USAGE_ALARM)
+                  .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                  .build()
+
+              val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+              val channel = NotificationChannel(
+                  channelId,
+                  "PesaLedger Alarm Reminders",
+                  NotificationManager.IMPORTANCE_HIGH
+              ).apply {
+                  setSound(bellUri, audioAttrs)
+                  enableVibration(true)
+              }
+              nm.createNotificationChannel(channel)
+
+              if (ActivityCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
+                  != PackageManager.PERMISSION_GRANTED
+              ) return
+
+              val notif = NotificationCompat.Builder(context, channelId)
+                  .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                  .setContentTitle(title)
+                  .setContentText(message)
+                  .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+                  .setCategory(NotificationCompat.CATEGORY_ALARM)
+                  .setPriority(NotificationCompat.PRIORITY_MAX)
+                  .setSound(bellUri)
+                  .setAutoCancel(true)
+                  .build()
+
+              NotificationManagerCompat.from(context).notify(notifId, notif)
+          }
+
+          private fun nextMonthEndAt7PmMillis(): Long {
+              val now = System.currentTimeMillis()
+              val cal = Calendar.getInstance().apply {
+                  set(Calendar.DAY_OF_MONTH, getActualMaximum(Calendar.DAY_OF_MONTH))
+                  set(Calendar.HOUR_OF_DAY, 19)
+                  set(Calendar.MINUTE, 0)
+                  set(Calendar.SECOND, 0)
+                  set(Calendar.MILLISECOND, 0)
+                  if (timeInMillis <= now) {
+                      add(Calendar.MONTH, 1)
+                      set(Calendar.DAY_OF_MONTH, getActualMaximum(Calendar.DAY_OF_MONTH))
+                      set(Calendar.HOUR_OF_DAY, 19)
+                      set(Calendar.MINUTE, 0)
+                      set(Calendar.SECOND, 0)
+                      set(Calendar.MILLISECOND, 0)
+                  }
+              }
+              return cal.timeInMillis
+          }
+
+          fun scheduleNextMonthEndAlarm(context: Context) {
+              val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+              val intent = Intent(context, ReminderAlarmReceiver::class.java)
+                  .putExtra("reminder_type", REMINDER_TYPE_MONTHLY)
+              val pi = PendingIntent.getBroadcast(
+                  context, 9103, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+              )
+              alarmManager.cancel(pi)
+              alarmManager.set(AlarmManager.RTC_WAKEUP, nextMonthEndAt7PmMillis(), pi)
+          }
+
+          fun ensureDefaultAlarmsScheduled(context: Context) {
+              val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+              val now = System.currentTimeMillis()
+
+              // 1. Nightly alarm every day at 8:00 PM (20:00)
+              val nightlyCal = Calendar.getInstance().apply {
+                  set(Calendar.HOUR_OF_DAY, 20)
+                  set(Calendar.MINUTE, 0)
+                  set(Calendar.SECOND, 0)
+                  set(Calendar.MILLISECOND, 0)
+                  if (timeInMillis <= now) add(Calendar.DAY_OF_YEAR, 1)
+              }
+              val nightlyIntent = Intent(context, ReminderAlarmReceiver::class.java)
+                  .putExtra("reminder_type", REMINDER_TYPE_NIGHTLY)
+              val nightlyPi = PendingIntent.getBroadcast(
+                  context, 9101, nightlyIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+              )
+              alarmManager.cancel(nightlyPi)
+              alarmManager.setInexactRepeating(
+                  AlarmManager.RTC_WAKEUP, nightlyCal.timeInMillis, AlarmManager.INTERVAL_DAY, nightlyPi
+              )
+
+              // 2. Weekly alarm every Sunday at 8:00 PM (20:00)
+              val weeklyCal = Calendar.getInstance().apply {
+                  set(Calendar.DAY_OF_WEEK, Calendar.SUNDAY)
+                  set(Calendar.HOUR_OF_DAY, 20)
+                  set(Calendar.MINUTE, 0)
+                  set(Calendar.SECOND, 0)
+                  set(Calendar.MILLISECOND, 0)
+                  if (timeInMillis <= now) add(Calendar.WEEK_OF_YEAR, 1)
+              }
+              val weeklyIntent = Intent(context, ReminderAlarmReceiver::class.java)
+                  .putExtra("reminder_type", REMINDER_TYPE_WEEKLY)
+              val weeklyPi = PendingIntent.getBroadcast(
+                  context, 9102, weeklyIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+              )
+              alarmManager.cancel(weeklyPi)
+              alarmManager.setInexactRepeating(
+                  AlarmManager.RTC_WAKEUP, weeklyCal.timeInMillis, AlarmManager.INTERVAL_DAY * 7L, weeklyPi
+              )
+
+              // 3. Monthly alarm on the last day of the month at 7:00 PM (19:00)
+              scheduleNextMonthEndAlarm(context)
           }
           EOF
 
@@ -545,6 +750,8 @@ jobs:
           import androidx.compose.ui.unit.dp
           import com.pesaledger.data.*
           import com.pesaledger.domain.*
+          import com.pesaledger.receiver.ensureDefaultAlarmsScheduled
+          import com.pesaledger.receiver.triggerAlarmBellNotification
           import kotlinx.coroutines.Dispatchers
           import kotlinx.coroutines.launch
           import kotlinx.coroutines.withContext
@@ -553,18 +760,30 @@ jobs:
           import java.io.File
 
           @Composable
-          fun PesaLedgerHome() {
+          fun PesaLedgerHome(
+              darkTheme: Boolean,
+              onToggleTheme: (Boolean) -> Unit
+          ) {
               val context = LocalContext.current
+              val prefs = remember { context.getSharedPreferences("pesaledger_prefs", Context.MODE_PRIVATE) }
               val dao = remember { PesaDatabase.open(context).ledgerDao() }
               val entries by dao.watchEntries().collectAsState(initial = emptyList())
               val unsorted by dao.watchUnsorted().collectAsState(initial = emptyList())
               val openDeni by dao.watchOpenDeni().collectAsState(initial = emptyList())
               val snapshot = remember(entries) { computeSnapshot(entries) }
 
+              LaunchedEffect(Unit) {
+                  ensureDefaultAlarmsScheduled(context)
+              }
+
               var sortingNow by remember { mutableStateOf(false) }
               var statusMessage by remember { mutableStateOf<String?>(null) }
               var customerInput by remember { mutableStateOf("") }
               var amountInput by remember { mutableStateOf("") }
+
+              val currentMode = remember {
+                  UsageMode.valueOf(prefs.getString("usage_mode", UsageMode.SINGLE_MPESA.name)!!)
+              }
               val scope = rememberCoroutineScope()
 
               if (sortingNow && unsorted.isNotEmpty()) {
@@ -583,9 +802,22 @@ jobs:
                   verticalArrangement = Arrangement.spacedBy(12.dp)
               ) {
                   item {
-                      Text("PesaLedger", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-                      Text("Latest M-Pesa Balance: KES ${"%,.0f".format(snapshot.latestBalance)}")
-                      statusMessage?.let { Text(it, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold) }
+                      Row(
+                          modifier = Modifier.fillMaxWidth(),
+                          horizontalArrangement = Arrangement.SpaceBetween
+                      ) {
+                          Column {
+                              Text("PesaLedger", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+                              Text("Latest M-Pesa Balance: KES ${"%,.0f".format(snapshot.latestBalance)}")
+                          }
+                          FilledTonalButton(onClick = { onToggleTheme(!darkTheme) }) {
+                              Text(if (darkTheme) "Light Mode" else "Dark Mode")
+                          }
+                      }
+                      statusMessage?.let {
+                          Spacer(modifier = Modifier.height(6.dp))
+                          Text(it, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+                      }
                   }
 
                   if (snapshot.unsortedCount > 0) {
@@ -595,14 +827,14 @@ jobs:
                                   modifier = Modifier.fillMaxWidth().padding(14.dp),
                                   horizontalArrangement = Arrangement.SpaceBetween
                               ) {
-                                  Text("${snapshot.unsortedCount} payments waiting to sort", fontWeight = FontWeight.SemiBold)
-                                  Button(onClick = { sortingNow = true }) { Text("Sort Now") }
+                                  Text("Review older payments (${snapshot.unsortedCount})", fontWeight = FontWeight.SemiBold)
+                                  Button(onClick = { sortingNow = true }) { Text("Open") }
                               }
                           }
                       }
                   }
 
-                  if (snapshot.warnPersonalEatingStock) {
+                  if (snapshot.warnPersonalEatingStock && currentMode != UsageMode.PERSONAL_ONLY) {
                       item {
                           Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
                               Text(
@@ -613,17 +845,19 @@ jobs:
                       }
                   }
 
-                  item {
-                      ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                          Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                              Text("My Business", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                              LineItem("Money In (Sales)", snapshot.businessIn)
-                              LineItem("Stock & Costs", -snapshot.businessOut)
-                              LineItem("M-Pesa Charges", -snapshot.businessFees)
-                              HorizontalDivider()
-                              LineItem("My Real Profit", snapshot.netBusinessProfit, bold = true)
-                              if (snapshot.fulizaBalance > 0) {
-                                  LineItem("Fuliza Owed", snapshot.fulizaBalance)
+                  if (currentMode != UsageMode.PERSONAL_ONLY) {
+                      item {
+                          ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                              Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                  Text("My Business", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                                  LineItem("Money In (Sales)", snapshot.businessIn)
+                                  LineItem("Stock & Costs", -snapshot.businessOut)
+                                  LineItem("M-Pesa Charges", -snapshot.businessFees)
+                                  HorizontalDivider()
+                                  LineItem("My Real Profit", snapshot.netBusinessProfit, bold = true)
+                                  if (snapshot.fulizaBalance > 0) {
+                                      LineItem("Fuliza Owed", snapshot.fulizaBalance)
+                                  }
                               }
                           }
                       }
@@ -634,6 +868,29 @@ jobs:
                           Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                               Text("My Personal Spending", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                               LineItem("Total Personal Spent", snapshot.personalSpent, bold = true)
+                          }
+                      }
+                  }
+
+                  item {
+                      ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                          Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                              Text("Built-In Alarm Schedule", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                              Text("• Nightly: Every day at 8:00 PM")
+                              Text("• Weekly: Every Sunday at 8:00 PM")
+                              Text("• Monthly: Last day of the month at 7:00 PM")
+                              Text("Custom bell sound • Always active offline", style = MaterialTheme.typography.bodyMedium)
+                              Spacer(modifier = Modifier.height(4.dp))
+                              OutlinedButton(
+                                  onClick = {
+                                      val sample = buildPeriodSummary(entries, 1, "Today Preview")
+                                      triggerAlarmBellNotification(context, "PesaLedger Alarm Bell", sample, 9199)
+                                      statusMessage = "Played custom alarm bell preview"
+                                  },
+                                  modifier = Modifier.fillMaxWidth()
+                              ) {
+                                  Text("Test Custom Alarm Bell")
+                              }
                           }
                       }
                   }
@@ -684,21 +941,13 @@ jobs:
                   item {
                       Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                           OutlinedButton(
-                              onClick = {
-                                  scope.launch {
-                                      statusMessage = exportLocalBackup(context, entries)
-                                  }
-                              },
+                              onClick = { scope.launch { statusMessage = exportLocalBackup(context, entries) } },
                               modifier = Modifier.weight(1f)
                           ) {
                               Text("Save Backup")
                           }
                           OutlinedButton(
-                              onClick = {
-                                  scope.launch {
-                                      statusMessage = restoreLocalBackup(context)
-                                  }
-                              },
+                              onClick = { scope.launch { statusMessage = restoreLocalBackup(context) } },
                               modifier = Modifier.weight(1f)
                           ) {
                               Text("Restore Backup")
@@ -882,26 +1131,41 @@ jobs:
           import com.pesaledger.data.computeSnapshot
           import com.pesaledger.domain.FlowKind
           import com.pesaledger.domain.UsageMode
+          import com.pesaledger.receiver.ensureDefaultAlarmsScheduled
           import com.pesaledger.ui.PesaLedgerHome
           import com.pesaledger.ui.scanLast30Days
-          import kotlinx.coroutines.launch
 
           class MainActivity : ComponentActivity() {
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
+                  ensureDefaultAlarmsScheduled(this)
                   setContent {
-                      MaterialTheme {
-                          FirstLaunchFlow()
+                      val context = LocalContext.current
+                      val prefs = remember { context.getSharedPreferences("pesaledger_prefs", Context.MODE_PRIVATE) }
+                      var darkTheme by remember { mutableStateOf(prefs.getBoolean("dark_theme", false)) }
+
+                      val colorScheme = if (darkTheme) darkColorScheme() else lightColorScheme()
+
+                      MaterialTheme(colorScheme = colorScheme) {
+                          FirstLaunchFlow(
+                              darkTheme = darkTheme,
+                              onToggleTheme = { enabled ->
+                                  darkTheme = enabled
+                                  prefs.edit().putBoolean("dark_theme", enabled).apply()
+                              }
+                          )
                       }
                   }
               }
           }
 
           @Composable
-          fun FirstLaunchFlow() {
+          fun FirstLaunchFlow(
+              darkTheme: Boolean,
+              onToggleTheme: (Boolean) -> Unit
+          ) {
               val context = LocalContext.current
               val prefs = remember { context.getSharedPreferences("pesaledger_prefs", Context.MODE_PRIVATE) }
-              val scope = rememberCoroutineScope()
 
               val perms = remember {
                   buildList {
@@ -919,27 +1183,22 @@ jobs:
                           PackageManager.PERMISSION_GRANTED
                   )
               }
+              var modeChosen by remember { mutableStateOf(prefs.getBoolean("mode_chosen", false)) }
+              var selectedMode by remember {
+                  mutableStateOf(UsageMode.valueOf(prefs.getString("usage_mode", UsageMode.SINGLE_MPESA.name)!!))
+              }
               var scanned by remember { mutableStateOf(prefs.getBoolean("scanned_30d", false)) }
               var showSummary by remember { mutableStateOf(false) }
 
               val launcher = rememberLauncherForActivityResult(
                   ActivityResultContracts.RequestMultiplePermissions()
               ) { res ->
-                  val ok = res[Manifest.permission.READ_SMS] == true
-                  granted = ok
-                  if (ok && !scanned) {
-                      scope.launch {
-                          scanLast30Days(context, UsageMode.SINGLE_MPESA)
-                          prefs.edit().putBoolean("scanned_30d", true).apply()
-                          scanned = true
-                          showSummary = true
-                      }
-                  }
+                  granted = res[Manifest.permission.READ_SMS] == true
               }
 
-              LaunchedEffect(granted) {
-                  if (granted && !scanned) {
-                      scanLast30Days(context, UsageMode.SINGLE_MPESA)
+              LaunchedEffect(granted, modeChosen, scanned) {
+                  if (granted && modeChosen && !scanned) {
+                      scanLast30Days(context, selectedMode)
                       prefs.edit().putBoolean("scanned_30d", true).apply()
                       scanned = true
                       showSummary = true
@@ -962,8 +1221,56 @@ jobs:
                                   onClick = { launcher.launch(perms) },
                                   modifier = Modifier.fillMaxWidth().height(54.dp)
                               ) {
-                                  Text("Allow SMS & Scan Last 30 Days")
+                                  Text("Allow Permissions & Continue")
                               }
+                          }
+                      }
+                  }
+                  !modeChosen -> {
+                      Surface(modifier = Modifier.fillMaxSize()) {
+                          Column(
+                              modifier = Modifier.fillMaxSize().padding(24.dp),
+                              verticalArrangement = Arrangement.spacedBy(12.dp)
+                          ) {
+                              Text("Choose How You Use M-Pesa", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                              Text("Pick where you belong first so your screen stays clean.")
+
+                              ModeChoiceCard(
+                                  title = "One M-Pesa for Business & Personal",
+                                  subtitle = "Prompts Business vs. Personal on new payments",
+                                  onSelect = {
+                                      selectedMode = UsageMode.SINGLE_MPESA
+                                      prefs.edit()
+                                          .putString("usage_mode", UsageMode.SINGLE_MPESA.name)
+                                          .putBoolean("mode_chosen", true)
+                                          .apply()
+                                      modeChosen = true
+                                  }
+                              )
+                              ModeChoiceCard(
+                                  title = "Separate Pochi / Till for Business",
+                                  subtitle = "Routes Pochi/Till to Business automatically",
+                                  onSelect = {
+                                      selectedMode = UsageMode.SEPARATE_POCHI_TILL
+                                      prefs.edit()
+                                          .putString("usage_mode", UsageMode.SEPARATE_POCHI_TILL.name)
+                                          .putBoolean("mode_chosen", true)
+                                          .apply()
+                                      modeChosen = true
+                                  }
+                              )
+                              ModeChoiceCard(
+                                  title = "Personal Use Only",
+                                  subtitle = "Tracks personal spending and balance without business profit",
+                                  onSelect = {
+                                      selectedMode = UsageMode.PERSONAL_ONLY
+                                      prefs.edit()
+                                          .putString("usage_mode", UsageMode.PERSONAL_ONLY.name)
+                                          .putBoolean("mode_chosen", true)
+                                          .apply()
+                                      modeChosen = true
+                                  }
+                              )
                           }
                       }
                   }
@@ -976,7 +1283,17 @@ jobs:
                       ThirtyDayReportScreen(onOpenApp = { showSummary = false })
                   }
                   else -> {
-                      PesaLedgerHome()
+                      PesaLedgerHome(darkTheme = darkTheme, onToggleTheme = onToggleTheme)
+                  }
+              }
+          }
+
+          @Composable
+          private fun ModeChoiceCard(title: String, subtitle: String, onSelect: () -> Unit) {
+              ElevatedCard(onClick = onSelect, modifier = Modifier.fillMaxWidth()) {
+                  Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                      Text(title, fontWeight = FontWeight.Bold)
+                      Text(subtitle, style = MaterialTheme.typography.bodyMedium)
                   }
               }
           }
