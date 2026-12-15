@@ -1,0 +1,942 @@
+name: Build PesaLedger APK
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Generate Gradle Wrapper if missing
+        run: |
+          if [ ! -f "./gradlew" ]; then
+            gradle wrapper --gradle-version 8.9 --distribution-type bin
+          fi
+          chmod +x gradlew
+
+      - name: Write PesaLedger project files
+        run: |
+          mkdir -p .github/workflows
+          mkdir -p app/src/main/java/com/pesaledger/data
+          mkdir -p app/src/main/java/com/pesaledger/domain
+          mkdir -p app/src/main/java/com/pesaledger/receiver
+          mkdir -p app/src/main/java/com/pesaledger/ui
+          mkdir -p app/src/main/res/values
+
+          cat << 'EOF' > settings.gradle.kts
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "PesaLedger"
+          include(":app")
+          EOF
+
+          cat << 'EOF' > build.gradle.kts
+          plugins {
+              id("com.android.application") version "8.7.2" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false
+              id("com.google.devtools.ksp") version "2.0.21-1.0.27" apply false
+          }
+          EOF
+
+          cat << 'EOF' > app/build.gradle.kts
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+              id("com.google.devtools.ksp")
+          }
+
+          android {
+              namespace = "com.pesaledger"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.pesaledger"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+
+              buildFeatures {
+                  compose = true
+              }
+          }
+
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.10.01"))
+              implementation("androidx.activity:activity-compose:1.9.3")
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.core:core-ktx:1.15.0")
+              implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+
+              val roomVersion = "2.6.1"
+              implementation("androidx.room:room-runtime:$roomVersion")
+              implementation("androidx.room:room-ktx:$roomVersion")
+              ksp("androidx.room:room-compiler:$roomVersion")
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/res/values/strings.xml
+          <resources>
+              <string name="app_name">PesaLedger</string>
+          </resources>
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.RECEIVE_SMS" />
+              <uses-permission android:name="android.permission.READ_SMS" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <receiver
+                      android:name=".receiver.MpesaSmsReceiver"
+                      android:enabled="true"
+                      android:exported="true"
+                      android:permission="android.permission.BROADCAST_SMS">
+                      <intent-filter android:priority="999">
+                          <action android:name="android.provider.Telephony.SMS_RECEIVED" />
+                      </intent-filter>
+                  </receiver>
+
+                  <receiver
+                      android:name=".receiver.QuickTagActionReceiver"
+                      android:enabled="true"
+                      android:exported="false" />
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/pesaledger/domain/MpesaSmsParser.kt
+          package com.pesaledger.domain
+
+          import java.util.Locale
+
+          enum class Direction { IN, OUT, FULIZA_LOAN, FULIZA_REPAY }
+          enum class LedgerScope { UNSORTED, BUSINESS, PERSONAL }
+          enum class AccountMode { SEPARATE_POCHI_TILL, SINGLE_MPESA, PERSONAL_ONLY }
+
+          data class ParsedMpesaSms(
+              val code: String,
+              val direction: Direction,
+              val amount: Double,
+              val fee: Double,
+              val balance: Double,
+              val counterparty: String,
+              val isPochiOrTill: Boolean,
+              val suggestedCategory: String,
+              val rawBody: String,
+              val timestamp: Long
+          )
+
+          object MpesaSmsParser {
+
+              private val codeRegex = Regex("^([A-Z0-9]{10})\\s+Confirmed", RegexOption.IGNORE_CASE)
+              private val amountRegex = Regex("Ksh([\\d,]+\\.\\d{2})", RegexOption.IGNORE_CASE)
+              private val feeRegex = Regex("Transaction cost,?\\s*Ksh([\\d,]+\\.\\d{2})", RegexOption.IGNORE_CASE)
+              private val balanceRegex = Regex("New M-PESA balance is Ksh([\\d,]+\\.\\d{2})", RegexOption.IGNORE_CASE)
+
+              private val transportKeywords = listOf(
+                  "sacco", "matatu", "shuttle", "coach", "express", "bus", "boda",
+                  "riders", "stage", "fuel", "petrol", "total", "shell", "rubis", "ola"
+              )
+              private val foodKeywords = listOf(
+                  "hotel", "cafe", "kitchen", "eatery", "bakery", "butchery", "grill",
+                  "pork", "fish", "kibanda", "milk", "water", "supermarket", "mart"
+              )
+              private val clothesKeywords = listOf(
+                  "fashion", "boutique", "wear", "shoes", "collection", "salon", "barber", "kinyozi"
+              )
+
+              fun parse(sender: String, body: String, timestamp: Long = System.currentTimeMillis()): ParsedMpesaSms? {
+                  if (!sender.contains("MPESA", ignoreCase = true) && !body.contains("Confirmed", ignoreCase = true)) {
+                      return null
+                  }
+
+                  val code = codeRegex.find(body)?.groupValues?.get(1) ?: return null
+                  val amounts = amountRegex.findAll(body).map {
+                      it.groupValues[1].replace(",", "").toDoubleOrNull() ?: 0.0
+                  }.toList()
+
+                  if (amounts.isEmpty()) return null
+                  val mainAmount = amounts.first()
+                  val fee = feeRegex.find(body)?.groupValues?.get(1)?.replace(",", "")?.toDoubleOrNull() ?: 0.0
+                  val balance = balanceRegex.find(body)?.groupValues?.get(1)?.replace(",", "")?.toDoubleOrNull() ?: 0.0
+
+                  val isPochiOrTill = body.contains("Pochi", ignoreCase = true) ||
+                          body.contains("Buy Goods", ignoreCase = true) ||
+                          body.contains("Till", ignoreCase = true)
+
+                  val direction = when {
+                      body.contains("Fuliza M-PESA amount is", ignoreCase = true) -> Direction.FULIZA_LOAN
+                      body.contains("used to partially pay your outstanding Fuliza", ignoreCase = true) ||
+                      body.contains("fully pay your outstanding Fuliza", ignoreCase = true) -> Direction.FULIZA_REPAY
+                      body.contains("You have received", ignoreCase = true) -> Direction.IN
+                      body.contains("sent to", ignoreCase = true) ||
+                      body.contains("paid to", ignoreCase = true) ||
+                      body.contains("Withdraw", ignoreCase = true) ||
+                      body.contains("bought", ignoreCase = true) -> Direction.OUT
+                      else -> Direction.OUT
+                  }
+
+                  val counterparty = extractCounterparty(body, direction)
+                  val suggestedCategory = guessCategory(body, counterparty, direction, mainAmount)
+
+                  return ParsedMpesaSms(
+                      code = code,
+                      direction = direction,
+                      amount = mainAmount,
+                      fee = fee,
+                      balance = balance,
+                      counterparty = counterparty,
+                      isPochiOrTill = isPochiOrTill,
+                      suggestedCategory = suggestedCategory,
+                      rawBody = body,
+                      timestamp = timestamp
+                  )
+              }
+
+              private fun extractCounterparty(body: String, direction: Direction): String {
+                  val pattern = when (direction) {
+                      Direction.IN -> Regex("from\\s+([A-Za-z0-9\\s.'-]+?)\\s+on\\s+", RegexOption.IGNORE_CASE)
+                      Direction.OUT -> Regex("(?:sent to|paid to|from)\\s+([A-Za-z0-9\\s.'-]+?)\\s+on\\s+", RegexOption.IGNORE_CASE)
+                      Direction.FULIZA_LOAN, Direction.FULIZA_REPAY -> return "Fuliza M-PESA"
+                  }
+                  return pattern.find(body)?.groupValues?.get(1)?.trim()?.take(32) ?: "M-Pesa Transaction"
+              }
+
+              private fun guessCategory(body: String, counterparty: String, direction: Direction, amount: Double): String {
+                  val lower = "${body.lowercase(Locale.ROOT)} ${counterparty.lowercase(Locale.ROOT)}"
+                  return when {
+                      direction == Direction.FULIZA_LOAN || direction == Direction.FULIZA_REPAY -> "Fuliza / Loan"
+                      lower.contains("airtime") || lower.contains("bundles") -> "Airtime & Data"
+                      transportKeywords.any { lower.contains(it) } -> "Transport / Fare"
+                      foodKeywords.any { lower.contains(it) } -> "Food"
+                      clothesKeywords.any { lower.contains(it) } -> "Clothes & Personal"
+                      direction == Direction.OUT && amount <= 150.0 && body.contains("sent to", ignoreCase = true) ->
+                          "Transport / Fare"
+                      direction == Direction.IN -> "Sales / Money In"
+                      else -> "General"
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/pesaledger/data/LedgerDatabase.kt
+          package com.pesaledger.data
+
+          import android.content.Context
+          import androidx.room.*
+          import com.pesaledger.domain.Direction
+          import com.pesaledger.domain.LedgerScope
+          import kotlinx.coroutines.flow.Flow
+
+          @Entity(tableName = "transactions")
+          data class TransactionEntity(
+              @PrimaryKey val code: String,
+              val direction: Direction,
+              val amount: Double,
+              val fee: Double,
+              val balanceAfter: Double,
+              val counterparty: String,
+              val scope: LedgerScope,
+              val category: String,
+              val timestamp: Long
+          )
+
+          @Dao
+          interface TransactionDao {
+              @Insert(onConflict = OnConflictStrategy.IGNORE)
+              suspend fun insert(tx: TransactionEntity)
+
+              @Insert(onConflict = OnConflictStrategy.IGNORE)
+              suspend fun insertAll(txs: List<TransactionEntity>)
+
+              @Query("UPDATE transactions SET scope = :scope, category = :category WHERE code = :code")
+              suspend fun updateTag(code: String, scope: LedgerScope, category: String)
+
+              @Query("SELECT * FROM transactions ORDER BY timestamp DESC")
+              fun observeAll(): Flow<List<TransactionEntity>>
+
+              @Query("SELECT * FROM transactions WHERE scope = 'UNSORTED' ORDER BY timestamp DESC")
+              fun observeUnsorted(): Flow<List<TransactionEntity>>
+          }
+
+          @Database(entities = [TransactionEntity::class], version = 1, exportSchema = false)
+          abstract class LedgerDatabase : RoomDatabase() {
+              abstract fun transactionDao(): TransactionDao
+
+              companion object {
+                  @Volatile private var INSTANCE: LedgerDatabase? = null
+
+                  fun get(context: Context): LedgerDatabase =
+                      INSTANCE ?: synchronized(this) {
+                          INSTANCE ?: Room.databaseBuilder(
+                              context.applicationContext,
+                              LedgerDatabase::class.java,
+                              "pesaledger_offline.db"
+                          ).build().also { INSTANCE = it }
+                      }
+              }
+          }
+
+          data class LedgerSummary(
+              val businessMoneyIn: Double = 0.0,
+              val businessCosts: Double = 0.0,
+              val businessMpesaFees: Double = 0.0,
+              val realBusinessProfit: Double = 0.0,
+              val personalSpending: Double = 0.0,
+              val personalByCategory: Map<String, Double> = emptyMap(),
+              val fulizaOwed: Double = 0.0,
+              val latestBalance: Double = 0.0,
+              val unsortedCount: Int = 0
+          ) {
+              val showStockWarning: Boolean
+                  get() = realBusinessProfit > 0 && personalSpending > (realBusinessProfit * 0.7)
+          }
+
+          fun calculateSummary(items: List<TransactionEntity>): LedgerSummary {
+              val bizIn = items.filter { it.scope == LedgerScope.BUSINESS && it.direction == Direction.IN }
+                  .sumOf { it.amount }
+              val bizOut = items.filter { it.scope == LedgerScope.BUSINESS && it.direction == Direction.OUT }
+                  .sumOf { it.amount }
+              val bizFees = items.filter { it.scope == LedgerScope.BUSINESS }
+                  .sumOf { it.fee }
+
+              val personalOut = items.filter { it.scope == LedgerScope.PERSONAL && it.direction == Direction.OUT }
+              val personalTotal = personalOut.sumOf { it.amount + it.fee }
+              val personalGrouped = personalOut.groupBy { it.category }
+                  .mapValues { entry -> entry.value.sumOf { it.amount + it.fee } }
+
+              val fulizaLoans = items.filter { it.direction == Direction.FULIZA_LOAN }.sumOf { it.amount }
+              val fulizaRepaid = items.filter { it.direction == Direction.FULIZA_REPAY }.sumOf { it.amount }
+
+              return LedgerSummary(
+                  businessMoneyIn = bizIn,
+                  businessCosts = bizOut,
+                  businessMpesaFees = bizFees,
+                  realBusinessProfit = bizIn - bizOut - bizFees,
+                  personalSpending = personalTotal,
+                  personalByCategory = personalGrouped,
+                  fulizaOwed = (fulizaLoans - fulizaRepaid).coerceAtLeast(0.0),
+                  latestBalance = items.firstOrNull()?.balanceAfter ?: 0.0,
+                  unsortedCount = items.count { it.scope == LedgerScope.UNSORTED }
+              )
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/pesaledger/receiver/SmsAndTagReceivers.kt
+          package com.pesaledger.receiver
+
+          import android.Manifest
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.provider.Telephony
+          import androidx.core.app.ActivityCompat
+          import androidx.core.app.NotificationCompat
+          import androidx.core.app.NotificationManagerCompat
+          import com.pesaledger.data.LedgerDatabase
+          import com.pesaledger.data.TransactionEntity
+          import com.pesaledger.domain.AccountMode
+          import com.pesaledger.domain.Direction
+          import com.pesaledger.domain.LedgerScope
+          import com.pesaledger.domain.MpesaSmsParser
+          import kotlinx.coroutines.CoroutineScope
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.launch
+
+          class MpesaSmsReceiver : BroadcastReceiver() {
+
+              override fun onReceive(context: Context, intent: Intent) {
+                  if (intent.action != Telephony.Sms.Intents.SMS_RECEIVED_ACTION) return
+                  val messages = Telephony.Sms.Intents.getMessagesFromIntent(intent)
+                  if (messages.isNullOrEmpty()) return
+
+                  val sender = messages[0].originatingAddress ?: ""
+                  val fullBody = messages.joinToString("") { it.messageBody ?: "" }
+                  val parsed = MpesaSmsParser.parse(sender, fullBody) ?: return
+
+                  val prefs = context.getSharedPreferences("pesaledger_prefs", Context.MODE_PRIVATE)
+                  val modeName = prefs.getString("account_mode", AccountMode.SINGLE_MPESA.name)!!
+                  val mode = AccountMode.valueOf(modeName)
+
+                  val initialScope = when {
+                      mode == AccountMode.PERSONAL_ONLY -> LedgerScope.PERSONAL
+                      mode == AccountMode.SEPARATE_POCHI_TILL && parsed.isPochiOrTill -> LedgerScope.BUSINESS
+                      mode == AccountMode.SEPARATE_POCHI_TILL && !parsed.isPochiOrTill -> LedgerScope.PERSONAL
+                      else -> LedgerScope.UNSORTED
+                  }
+
+                  val pendingResult = goAsync()
+                  CoroutineScope(Dispatchers.IO).launch {
+                      try {
+                          LedgerDatabase.get(context).transactionDao().insert(
+                              TransactionEntity(
+                                  code = parsed.code,
+                                  direction = parsed.direction,
+                                  amount = parsed.amount,
+                                  fee = parsed.fee,
+                                  balanceAfter = parsed.balance,
+                                  counterparty = parsed.counterparty,
+                                  scope = initialScope,
+                                  category = parsed.suggestedCategory,
+                                  timestamp = parsed.timestamp
+                              )
+                          )
+                          if (initialScope == LedgerScope.UNSORTED) {
+                              showQuickTagPopup(context, parsed.code, parsed.direction, parsed.amount, parsed.fee, parsed.counterparty)
+                          }
+                      } finally {
+                          pendingResult.finish()
+                      }
+                  }
+              }
+
+              private fun showQuickTagPopup(
+                  context: Context,
+                  code: String,
+                  direction: Direction,
+                  amount: Double,
+                  fee: Double,
+                  counterparty: String
+              ) {
+                  val channelId = "mpesa_instant_sort"
+                  val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  nm.createNotificationChannel(
+                      NotificationChannel(channelId, "Instant Payment Sort", NotificationManager.IMPORTANCE_HIGH)
+                  )
+
+                  if (ActivityCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
+                      != PackageManager.PERMISSION_GRANTED
+                  ) return
+
+                  val verb = if (direction == Direction.IN) "Received" else "Paid"
+                  val notifId = code.hashCode()
+
+                  fun actionIntent(scope: LedgerScope, category: String, reqCode: Int): PendingIntent {
+                      val i = Intent(context, QuickTagActionReceiver::class.java).apply {
+                          putExtra("code", code)
+                          putExtra("scope", scope.name)
+                          putExtra("category", category)
+                          putExtra("notifId", notifId)
+                      }
+                      return PendingIntent.getBroadcast(
+                          context, reqCode, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                      )
+                  }
+
+                  val bizCategory = if (direction == Direction.IN) "Business Sale" else "Business Expense"
+                  val personalCategory = "Personal"
+
+                  val notification = NotificationCompat.Builder(context, channelId)
+                      .setSmallIcon(android.R.drawable.ic_dialog_info)
+                      .setContentTitle("$verb KES ${amount.toInt()} • $counterparty")
+                      .setContentText("Fee: KES ${fee.toInt()} • Tap Business or Personal")
+                      .setPriority(NotificationCompat.PRIORITY_HIGH)
+                      .setAutoCancel(true)
+                      .addAction(0, "Business", actionIntent(LedgerScope.BUSINESS, bizCategory, notifId + 1))
+                      .addAction(0, "Personal", actionIntent(LedgerScope.PERSONAL, personalCategory, notifId + 2))
+                      .build()
+
+                  NotificationManagerCompat.from(context).notify(notifId, notification)
+              }
+          }
+
+          class QuickTagActionReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  val code = intent.getStringExtra("code") ?: return
+                  val scope = LedgerScope.valueOf(intent.getStringExtra("scope") ?: return)
+                  val category = intent.getStringExtra("category") ?: "General"
+                  val notifId = intent.getIntExtra("notifId", 0)
+
+                  NotificationManagerCompat.from(context).cancel(notifId)
+
+                  val pendingResult = goAsync()
+                  CoroutineScope(Dispatchers.IO).launch {
+                      try {
+                          LedgerDatabase.get(context).transactionDao().updateTag(code, scope, category)
+                      } finally {
+                          pendingResult.finish()
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/pesaledger/ui/PesaLedgerScreens.kt
+          package com.pesaledger.ui
+
+          import android.content.Context
+          import android.net.Uri
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.unit.dp
+          import com.pesaledger.data.*
+          import com.pesaledger.domain.*
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.withContext
+
+          @Composable
+          fun MainDashboardScreen() {
+              val context = LocalContext.current
+              val dao = remember { LedgerDatabase.get(context).transactionDao() }
+              val allTx by dao.observeAll().collectAsState(initial = emptyList())
+              val unsortedTx by dao.observeUnsorted().collectAsState(initial = emptyList())
+              val summary = remember(allTx) { calculateSummary(allTx) }
+              var showSortQueue by remember { mutableStateOf(false) }
+              val coroutineScope = rememberCoroutineScope()
+
+              if (showSortQueue && unsortedTx.isNotEmpty()) {
+                  QuickSortQueueScreen(
+                      queue = unsortedTx,
+                      onTag = { code, scope, category ->
+                          coroutineScope.launch { dao.updateTag(code, scope, category) }
+                      },
+                      onDone = { showSortQueue = false }
+                  )
+                  return
+              }
+
+              LazyColumn(
+                  modifier = Modifier.fillMaxSize().padding(16.dp),
+                  verticalArrangement = Arrangement.spacedBy(12.dp)
+              ) {
+                  item {
+                      Text("PesaLedger", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+                      Text("M-Pesa Balance: KES ${"%,.0f".format(summary.latestBalance)}")
+                  }
+
+                  if (summary.unsortedCount > 0) {
+                      item {
+                          Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
+                              Row(
+                                  modifier = Modifier.fillMaxWidth().padding(14.dp),
+                                  horizontalArrangement = Arrangement.SpaceBetween
+                              ) {
+                                  Text("${summary.unsortedCount} payments waiting to sort", fontWeight = FontWeight.SemiBold)
+                                  Button(onClick = { showSortQueue = true }) { Text("Sort Now") }
+                              }
+                          }
+                      }
+                  }
+
+                  if (summary.showStockWarning) {
+                      item {
+                          Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+                              Text(
+                                  "Heads up: Your personal spending (KES ${summary.personalSpending.toInt()}) is close to your business profit. Careful not to spend restock money!",
+                                  modifier = Modifier.padding(14.dp),
+                                  style = MaterialTheme.typography.bodyMedium
+                              )
+                          }
+                      }
+                  }
+
+                  item {
+                      ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                          Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                              Text("My Business", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                              SummaryRow("Money In (Sales)", summary.businessMoneyIn)
+                              SummaryRow("Stock & Business Costs", -summary.businessCosts)
+                              SummaryRow("M-Pesa Charges", -summary.businessMpesaFees)
+                              HorizontalDivider()
+                              SummaryRow("My Real Profit", summary.realBusinessProfit, bold = true)
+                              if (summary.fulizaOwed > 0) {
+                                  SummaryRow("What I Owe (Fuliza)", summary.fulizaOwed)
+                              }
+                          }
+                      }
+                  }
+
+                  item {
+                      ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                          Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                              Text("My Personal Spending", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                              SummaryRow("Total Personal Spent", summary.personalSpending, bold = true)
+                              summary.personalByCategory.forEach { (cat, total) ->
+                                  SummaryRow("• $cat", total)
+                              }
+                          }
+                      }
+                  }
+
+                  items(allTx.take(20)) { tx ->
+                      ListItem(
+                          headlineContent = { Text("${tx.counterparty} • KES ${tx.amount.toInt()}") },
+                          supportingContent = { Text("${tx.scope.name} • ${tx.category} • Fee KES ${tx.fee.toInt()}") }
+                      )
+                  }
+              }
+          }
+
+          @Composable
+          private fun SummaryRow(label: String, amount: Double, bold: Boolean = false) {
+              Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                  Text(label, fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal)
+                  Text("KES ${"%,.0f".format(amount)}", fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal)
+              }
+          }
+
+          @Composable
+          fun QuickSortQueueScreen(
+              queue: List<TransactionEntity>,
+              onTag: (String, LedgerScope, String) -> Unit,
+              onDone: () -> Unit
+          ) {
+              val current = queue.firstOrNull()
+              if (current == null) {
+                  LaunchedEffect(Unit) { onDone() }
+                  return
+              }
+
+              Column(
+                  modifier = Modifier.fillMaxSize().padding(20.dp),
+                  verticalArrangement = Arrangement.spacedBy(14.dp)
+              ) {
+                  Text("Sort Payments (${queue.size} left)", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+
+                  ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                      Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                          Text(if (current.direction == Direction.IN) "MONEY IN" else "MONEY OUT")
+                          Text("KES ${"%,.0f".format(current.amount)}", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
+                          Text(current.counterparty, style = MaterialTheme.typography.titleMedium)
+                          Text("M-Pesa Fee: KES ${current.fee.toInt()}")
+                      }
+                  }
+
+                  Button(
+                      onClick = { onTag(current.code, LedgerScope.BUSINESS, if (current.direction == Direction.IN) "Sales" else "Business Stock") },
+                      modifier = Modifier.fillMaxWidth().height(52.dp)
+                  ) {
+                      Text(if (current.direction == Direction.IN) "Business Sale" else "Business Stock / Expense")
+                  }
+
+                  OutlinedButton(
+                      onClick = { onTag(current.code, LedgerScope.PERSONAL, "Personal") },
+                      modifier = Modifier.fillMaxWidth().height(52.dp)
+                  ) {
+                      Text("Personal")
+                  }
+
+                  TextButton(onClick = onDone) { Text("Finish Later") }
+              }
+          }
+
+          suspend fun importPast30DaysSms(context: Context, mode: AccountMode) = withContext(Dispatchers.IO) {
+              val thirtyDaysAgo = System.currentTimeMillis() - (30L * 24 * 60 * 60 * 1000)
+              val imported = mutableListOf<TransactionEntity>()
+
+              context.contentResolver.query(
+                  Uri.parse("content://sms/inbox"),
+                  arrayOf("address", "body", "date"),
+                  "date >= ?",
+                  arrayOf(thirtyDaysAgo.toString()),
+                  "date DESC"
+              )?.use { cursor ->
+                  while (cursor.moveToNext()) {
+                      val address = cursor.getString(0) ?: ""
+                      val body = cursor.getString(1) ?: ""
+                      val date = cursor.getLong(2)
+                      val parsed = MpesaSmsParser.parse(address, body, date) ?: continue
+
+                      val scope = when {
+                          mode == AccountMode.PERSONAL_ONLY -> LedgerScope.PERSONAL
+                          mode == AccountMode.SEPARATE_POCHI_TILL && parsed.isPochiOrTill -> LedgerScope.BUSINESS
+                          mode == AccountMode.SEPARATE_POCHI_TILL && !parsed.isPochiOrTill -> LedgerScope.PERSONAL
+                          else -> LedgerScope.UNSORTED
+                      }
+                      imported.add(
+                          TransactionEntity(
+                              code = parsed.code,
+                              direction = parsed.direction,
+                              amount = parsed.amount,
+                              fee = parsed.fee,
+                              balanceAfter = parsed.balance,
+                              counterparty = parsed.counterparty,
+                              scope = scope,
+                              category = parsed.suggestedCategory,
+                              timestamp = parsed.timestamp
+                          )
+                      )
+                  }
+              }
+
+              if (imported.isNotEmpty()) {
+                  LedgerDatabase.get(context).transactionDao().insertAll(imported)
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/pesaledger/MainActivity.kt
+          package com.pesaledger
+
+          import android.Manifest
+          import android.content.Context
+          import android.content.pm.PackageManager
+          import android.os.Build
+          import android.os.Bundle
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.compose.setContent
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.unit.dp
+          import androidx.core.content.ContextCompat
+          import com.pesaledger.data.LedgerDatabase
+          import com.pesaledger.data.calculateSummary
+          import com.pesaledger.domain.AccountMode
+          import com.pesaledger.ui.MainDashboardScreen
+          import com.pesaledger.ui.importPast30DaysSms
+          import kotlinx.coroutines.launch
+
+          class MainActivity : ComponentActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContent {
+                      MaterialTheme {
+                          FirstLaunchAutoSetup()
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun FirstLaunchAutoSetup() {
+              val context = LocalContext.current
+              val prefs = remember { context.getSharedPreferences("pesaledger_prefs", Context.MODE_PRIVATE) }
+              val scope = rememberCoroutineScope()
+
+              val requiredPermissions = remember {
+                  buildList {
+                      add(Manifest.permission.READ_SMS)
+                      add(Manifest.permission.RECEIVE_SMS)
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                          add(Manifest.permission.POST_NOTIFICATIONS)
+                      }
+                  }.toTypedArray()
+              }
+
+              var hasSmsPermission by remember {
+                  mutableStateOf(
+                      ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) ==
+                          PackageManager.PERMISSION_GRANTED
+                  )
+              }
+              var initialScanDone by remember { mutableStateOf(prefs.getBoolean("initial_scan_done", false)) }
+              var showFirstSnapshot by remember { mutableStateOf(false) }
+
+              val permissionLauncher = rememberLauncherForActivityResult(
+                  ActivityResultContracts.RequestMultiplePermissions()
+              ) { results ->
+                  val granted = results[Manifest.permission.READ_SMS] == true
+                  hasSmsPermission = granted
+                  if (granted && !initialScanDone) {
+                      scope.launch {
+                          importPast30DaysSms(context, AccountMode.SINGLE_MPESA)
+                          prefs.edit().putBoolean("initial_scan_done", true).apply()
+                          initialScanDone = true
+                          showFirstSnapshot = true
+                      }
+                  }
+              }
+
+              LaunchedEffect(hasSmsPermission) {
+                  if (hasSmsPermission && !initialScanDone) {
+                      importPast30DaysSms(context, AccountMode.SINGLE_MPESA)
+                      prefs.edit().putBoolean("initial_scan_done", true).apply()
+                      initialScanDone = true
+                      showFirstSnapshot = true
+                  }
+              }
+
+              when {
+                  !hasSmsPermission -> {
+                      PermissionWelcomeScreen(
+                          onGrantClick = { permissionLauncher.launch(requiredPermissions) }
+                      )
+                  }
+                  !initialScanDone -> {
+                      Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                          Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                              CircularProgressIndicator()
+                              Text("Reading your past 30 days of M-Pesa...", style = MaterialTheme.typography.titleMedium)
+                          }
+                      }
+                  }
+                  showFirstSnapshot -> {
+                      First30DaysSnapshotScreen(
+                          onContinue = { showFirstSnapshot = false }
+                      )
+                  }
+                  else -> {
+                      MainDashboardScreen()
+                  }
+              }
+          }
+
+          @Composable
+          private fun PermissionWelcomeScreen(onGrantClick: () -> Unit) {
+              Surface(modifier = Modifier.fillMaxSize()) {
+                  Column(
+                      modifier = Modifier.fillMaxSize().padding(24.dp),
+                      verticalArrangement = Arrangement.Center,
+                      horizontalAlignment = Alignment.CenterHorizontally
+                  ) {
+                      Text("PesaLedger", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
+                      Spacer(modifier = Modifier.height(12.dp))
+                      Text(
+                          "See your past 30 days of M-Pesa activity, hidden M-Pesa charges, and personal vs. business profit automatically.",
+                          style = MaterialTheme.typography.bodyLarge
+                      )
+                      Spacer(modifier = Modifier.height(12.dp))
+                      Text(
+                          "100% Offline: Your messages never leave this phone.",
+                          style = MaterialTheme.typography.labelLarge,
+                          color = MaterialTheme.colorScheme.primary
+                      )
+                      Spacer(modifier = Modifier.height(24.dp))
+                      Button(
+                          onClick = onGrantClick,
+                          modifier = Modifier.fillMaxWidth().height(54.dp)
+                      ) {
+                          Text("Allow SMS & Show My 30-Day Report")
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          private fun First30DaysSnapshotScreen(onContinue: () -> Unit) {
+              val context = LocalContext.current
+              val dao = remember { LedgerDatabase.get(context).transactionDao() }
+              val allTx by dao.observeAll().collectAsState(initial = emptyList())
+              val summary = remember(allTx) { calculateSummary(allTx) }
+
+              val totalIn = allTx.filter { it.direction.name == "IN" }.sumOf { it.amount }
+              val totalOut = allTx.filter { it.direction.name == "OUT" }.sumOf { it.amount }
+              val totalFees = allTx.sumOf { it.fee }
+
+              Surface(modifier = Modifier.fillMaxSize()) {
+                  Column(
+                      modifier = Modifier.fillMaxSize().padding(20.dp),
+                      verticalArrangement = Arrangement.spacedBy(14.dp)
+                  ) {
+                      Text("Your Last 30 Days on M-Pesa", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                      Text("Found ${allTx.size} M-Pesa transactions on this phone.")
+
+                      ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                          Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                              Text("Total Money Received: KES ${"%,.0f".format(totalIn)}", fontWeight = FontWeight.SemiBold)
+                              Text("Total Money Spent / Sent: KES ${"%,.0f".format(totalOut)}", fontWeight = FontWeight.SemiBold)
+                              Text("Total M-Pesa Charges Paid: KES ${"%,.0f".format(totalFees)}", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
+                              HorizontalDivider()
+                              Text("Current Balance: KES ${"%,.0f".format(summary.latestBalance)}", fontWeight = FontWeight.Bold)
+                          }
+                      }
+
+                      if (summary.unsortedCount > 0) {
+                          Text(
+                              "Tip: ${summary.unsortedCount} transactions are ready to be marked as Personal or Business so you see your exact profit.",
+                              style = MaterialTheme.typography.bodyMedium
+                          )
+                      }
+
+                      Spacer(modifier = Modifier.weight(1f))
+
+                      Button(
+                          onClick = onContinue,
+                          modifier = Modifier.fillMaxWidth().height(54.dp)
+                      ) {
+                          Text("Open My Full Ledger")
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: PesaLedger-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
